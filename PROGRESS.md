@@ -6,7 +6,7 @@
 - [x] Step 3a
 - [x] Step 3b
 - [x] Step 3c
-- [ ] Step 3d
+- [x] Step 3d
 - [ ] Step 4a
 - [ ] Step 4b
 - [ ] Step 4c
@@ -78,3 +78,13 @@ None.
   - `.\venv\Scripts\python.exe -c "from src.security import forward_privacy_demo; print(forward_privacy_demo().to_string(index=False))"`
 - **Known bugs:** None. Note: for small batch sizes, `verify_batch` may be slower than `verify_sequential` due to `ThreadPoolExecutor` pool creation overhead (no faked speedups).
 - **Next step:** Step 3d
+
+### Step 3d — Security integration in simulation loop
+- **Status:** DONE
+- **What was built:** Integrated cryptographic security into `src/simulate.py` (`--security on/off`) without changing `src/platoon.py` dynamics or existing `src/security.py` function signatures. Added wire serializers (`serialize_sealed_beacon`, `deserialize_sealed_beacon`, `serialize_signed_beacon`, `deserialize_signed_beacon`) in `src/security.py` and key-free secured-mode deception tampering (`SBv1:` tampered beacon with invalid old sig; `SLv1:` ciphertext byte flip) in `src/attacks.py`. Dual-path design choice: (1) follower-to-leader telemetry is signed, sealed via `seal()` with the leader's epoch public key, rotated every `epoch_length` seconds via `LeaderKeyManager.advance_epoch()`, and processed via `process_beacon()`; (2) predecessor-to-follower CACC beacons are signed with Ed25519 + CA cert (`sign_beacon`/`verify_beacon_sig_reason`) and checked for `delta_T` freshness (`STALE`) and strict monotonic `seq` (`REPLAY_SEQ`) before reaching the controller. Every accept/reject decision is logged to `results/security_log.csv`. Added `tests/test_integration.py` and ran a 5-seed security OFF vs. ON comparison under attacks.
+- **Files touched:** `config.yaml`, `src/security.py`, `src/attacks.py`, `src/simulate.py`, `tests/test_integration.py`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\python.exe -m src.simulate --attacks on --security on --seed 42`
+  - `.\venv\Scripts\pytest.exe -v`
+- **Known bugs:** None. Under `security_on=True` without IDS/fallback (Steps 4a–4c), rejected beacons are safely dropped rather than consumed, so CACC holds the last valid predecessor acceleration until a fresh valid beacon arrives.
+- **Next step:** Step 4a

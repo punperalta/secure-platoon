@@ -43,7 +43,7 @@ network:
 
 security:
   delta_T: 0.15           # Beacon freshness window (seconds)
-  epoch_length: 100       # Key ratchet epoch length (beacons or steps per epoch)
+  epoch_length: 20        # Key ratchet epoch length (seconds)
   cert_validity_s: 300.0  # Pseudonym / vehicle certificate validity window (seconds)
 
 attacks:

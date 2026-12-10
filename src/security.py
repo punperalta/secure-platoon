@@ -706,3 +706,68 @@ def forward_privacy_demo(seed: int = 42) -> pd.DataFrame:
             }
         )
     return pd.DataFrame(rows)
+
+
+_WIRE_SEALED_PREFIX = b"SLv1:"
+_WIRE_SIGNED_PREFIX = b"SBv1:"
+_WIRE_SEALED_HDR = struct.Struct("!QIIII")
+_WIRE_SIGNED_HDR = struct.Struct("!III")
+
+
+def serialize_sealed_beacon(sealed: SealedBeacon) -> bytes:
+    """Serialize a :class:`SealedBeacon` into wire bytes for V2X transport."""
+    hdr = _WIRE_SEALED_HDR.pack(
+        sealed.epoch_id,
+        sealed.sender_id,
+        len(sealed.ephemeral_pubkey),
+        len(sealed.nonce),
+        len(sealed.ciphertext),
+    )
+    return _WIRE_SEALED_PREFIX + hdr + sealed.ephemeral_pubkey + sealed.nonce + sealed.ciphertext
+
+
+def deserialize_sealed_beacon(data: bytes) -> SealedBeacon:
+    """Deserialize wire bytes into a :class:`SealedBeacon`."""
+    if not data.startswith(_WIRE_SEALED_PREFIX):
+        raise ValueError("Invalid sealed beacon wire prefix.")
+    off = len(_WIRE_SEALED_PREFIX)
+    epoch_id, sender_id, pk_len, n_len, ct_len = _WIRE_SEALED_HDR.unpack_from(data, off)
+    off += _WIRE_SEALED_HDR.size
+    eph = data[off : off + pk_len]
+    nonce = data[off + pk_len : off + pk_len + n_len]
+    ct = data[off + pk_len + n_len : off + pk_len + n_len + ct_len]
+    if len(data) != off + pk_len + n_len + ct_len:
+        raise ValueError("Truncated or trailing bytes in sealed beacon.")
+    return SealedBeacon(eph, nonce, ct, epoch_id, sender_id)
+
+
+def serialize_signed_beacon(
+    beacon: Beacon,
+    signature: bytes,
+    cert: VehicleCertificate,
+) -> bytes:
+    """Serialize a signed plaintext beacon and certificate for follower V2X links."""
+    b_bytes = beacon.to_bytes()
+    c_bytes = _encode_cert_ref(cert)
+    hdr = _WIRE_SIGNED_HDR.pack(len(b_bytes), len(signature), len(c_bytes))
+    return _WIRE_SIGNED_PREFIX + hdr + b_bytes + signature + c_bytes
+
+
+def deserialize_signed_beacon(
+    data: bytes,
+) -> tuple[Beacon, bytes, VehicleCertificate]:
+    """Deserialize signed beacon wire bytes into ``(beacon, signature, cert)``."""
+    if not data.startswith(_WIRE_SIGNED_PREFIX):
+        raise ValueError("Invalid signed beacon wire prefix.")
+    off = len(_WIRE_SIGNED_PREFIX)
+    b_len, s_len, c_len = _WIRE_SIGNED_HDR.unpack_from(data, off)
+    off += _WIRE_SIGNED_HDR.size
+    b_bytes = data[off : off + b_len]
+    sig = data[off + b_len : off + b_len + s_len]
+    c_bytes = data[off + b_len + s_len : off + b_len + s_len + c_len]
+    if len(data) != off + b_len + s_len + c_len:
+        raise ValueError("Malformed signed beacon payload.")
+    cert = _decode_cert_ref(c_bytes)
+    if not isinstance(cert, VehicleCertificate):
+        raise ValueError("Expected VehicleCertificate in signed beacon.")
+    return Beacon.from_bytes(b_bytes), sig, cert

@@ -17,6 +17,12 @@ from scipy.stats.qmc import Sobol
 from src.beacon import Beacon
 from src.config import AttackConfig
 from src.network import Packet
+from src.security import (
+    deserialize_sealed_beacon,
+    deserialize_signed_beacon,
+    serialize_sealed_beacon,
+    serialize_signed_beacon,
+)
 
 
 @dataclass(frozen=True)
@@ -92,9 +98,25 @@ class AttackScheduler:
         )
 
     def tamper_payload(self, payload: bytes, secured: bool = False) -> bytes:
-        """Tamper beacon bytes; in secured mode leaves signature invalid."""
+        """Tamper beacon bytes without keys; secured mode invalidates sig/AEAD."""
         if not secured:
             return self.tamper_beacon(Beacon.from_bytes(payload)).to_bytes()
+        if payload.startswith(b"SBv1:"):
+            beacon, old_sig, cert = deserialize_signed_beacon(payload)
+            return serialize_signed_beacon(self.tamper_beacon(beacon), old_sig, cert)
+        if payload.startswith(b"SLv1:"):
+            sealed = deserialize_sealed_beacon(payload)
+            ct = bytearray(sealed.ciphertext)
+            if ct:
+                ct[0] ^= 0xFF
+            tampered = type(sealed)(
+                ephemeral_pubkey=sealed.ephemeral_pubkey,
+                nonce=sealed.nonce,
+                ciphertext=bytes(ct),
+                epoch_id=sealed.epoch_id,
+                sender_id=sealed.sender_id,
+            )
+            return serialize_sealed_beacon(tampered)
         buf = bytearray(payload)
         if buf:
             buf[len(buf) // 2] ^= 0xFF
