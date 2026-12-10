@@ -58,6 +58,14 @@ pip install -r requirements.txt
 pytest
 ```
 
+## Dashboard
+
+Launch the interactive Streamlit dashboard:
+
+```bash
+streamlit run dashboard/app.py
+```
+
 ## Status
 
-Initial project skeleton and configuration only; module logic is stubbed and not yet implemented.
+Simulation core, Sobol attacks, cryptographic layer, rule-based IDS/trust fallback, metrics, and Streamlit dashboard implemented.

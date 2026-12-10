@@ -9,8 +9,8 @@
 - [x] Step 3d
 - [x] Step 4a
 - [x] Step 4b
-- [ ] Step 4c
-- [ ] Step 5
+- [x] Step 4c
+- [x] Step 5
 - [ ] Step 6
 - [ ] Step 7
 
@@ -108,3 +108,22 @@ None.
   - `.\venv\Scripts\pytest.exe -v`
 - **Known bugs:** None.
 - **Next step:** Step 4c
+
+### Step 4c — Metrics evaluation and `--config` mode preset switch
+- **Status:** DONE
+- **What was built:** Implemented `AttackWindow`, `extract_attack_windows()`, `compute_detection_table()` (per-attack-type TPR, FPR defined as outside-any-attack-window alerts normalized by clean `(timestep, vehicle)` opportunities, and detection latency `alert.time - attack.start`), `compute_stability_recovery()` (time after each attack ends until max spacing error stays <= threshold for `hold_duration_s`), and `MetricsRecorder` in `src/metrics.py`. Added `--config {none,crypto,crypto_ids,full}` (`apply_config_preset`) and `--config-file` in `src/simulate.py`, recording all emitted alerts and exporting `results/detection_table.csv`. Added hand-built unit tests in `tests/test_metrics.py` and ran the 3-seed `full` acceptance table (`seeds 42..44`).
+- **Files touched:** `src/metrics.py`, `src/simulate.py`, `tests/test_metrics.py`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\python.exe -m src.simulate --config full --attacks on --seed 42`
+  - `.\venv\Scripts\pytest.exe -v`
+- **Known bugs:** None. Under attacks in `full` mode, post-window transient alerts (e.g., `silence` firing briefly after `w.end` before the next scheduled beacon arrives) account for small non-zero `fpr` (`~0.0018`–`0.0024`), while clean runs have `0` alerts.
+- **Next step:** Step 5
+
+### Step 5 — Streamlit interactive dashboard
+- **Status:** DONE
+- **What was built:** Implemented `dashboard/app.py` with wide layout, consistent palette, sidebar controls (`config` preset `none`/`crypto`/`crypto_ids`/`full`, `network profile` `6g`/`dsrc`, `seed`, `attacks` toggle, and a `Run simulation` subprocess button launching `python -m src.simulate`), and 6 titled panels: (1) Speed & Gap per vehicle with shaded attack intervals from `attack_log.csv`; (2) Attack vs. Alert timeline; (3) Per-vehicle trust status heatmap over time from `trust_log.csv`; (4) Metric cards (collisions, min gap, spacing RMS, TPR, FPR, mean detection latency); (5) Crypto overhead (live-measured Ed25519 sign/verify and sequential vs. parallel batch timings via `src.security`); (6) Reject reasons bar chart from `security_log.csv`. Added `streamlit run dashboard/app.py` instructions to `README.md`. Left all `src/` files untouched.
+- **Files touched:** `dashboard/app.py`, `README.md`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\streamlit.exe run dashboard/app.py`
+- **Known bugs:** None. Note on `src/` export gaps (left untouched as requested): (a) `src/simulate.py` does not export raw `Alert` rows (`results/alerts_log.csv`), so Panel 2 falls back to `trust_log.csv` transitions and `security_log.csv` rejections; (b) `src/simulate.py` does not export crypto sign/verify or seq-vs-batch timings, so Panel 5 measures them live via `src.security`.
+- **Next step:** Step 6

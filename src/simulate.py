@@ -15,8 +15,14 @@ import pandas as pd
 from src.attacks import AttackScheduler
 from src.beacon import Beacon
 from src.config import AppConfig, load_config
-from src.ids import BeaconObservation, RuleBasedIDS, TrustManager
-from src.metrics import SimulationSummary
+from src.ids import Alert, BeaconObservation, RuleBasedIDS, TrustManager
+from src.metrics import (
+    AttackWindow,
+    SimulationSummary,
+    compute_detection_table,
+    compute_stability_recovery,
+    extract_attack_windows,
+)
 from src.network import Packet, V2XChannel
 from src.platoon import Platoon, VehicleState
 from src.security import (
@@ -48,8 +54,11 @@ class SimulationResult:
     attack_log_path: str | None = None
     security_log_path: str | None = None
     trust_log_path: str | None = None
+    detection_table_path: str | None = None
     reject_counts: dict[str, int] = field(default_factory=dict)
     controller_switches: int = 0
+    alerts: tuple[Alert, ...] = ()
+    stability_recovery_s: float | None = None
 
 
 @dataclass
@@ -278,6 +287,7 @@ def _evaluate_ids_and_fallback(
     fallback_enabled: bool,
     prev_fallback: dict[int, bool],
     trust_logs: list[dict[str, object]],
+    all_alerts: list[Alert],
 ) -> tuple[dict[int, bool], int, int]:
     """Run IDS + trust transitions and return fallback map, alert count, switch count."""
     if ids is None or trust_mgr is None:
@@ -287,6 +297,7 @@ def _evaluate_ids_and_fallback(
         for i in range(1, len(platoon.vehicles))
     }
     alerts = ids.step(t, obs, radar_gaps)
+    all_alerts.extend(alerts)
     for tr in trust_mgr.update(t, alerts):
         trust_logs.append(
             {
@@ -361,6 +372,7 @@ def run_simulation(config: AppConfig) -> SimulationResult:
     latest: dict[int, Beacon | None] = {i: None for i in range(1, n_followers + 1)}
     prev_fb: dict[int, bool] = {i: False for i in range(1, n_followers + 1)}
     rows, all_gaps, all_errors, trust_logs = [], [], [], []
+    all_alerts: list[Alert] = []
     seq, total_alerts, total_switches, fb_steps = 0, 0, 0, 0
 
     for step_idx in range(n_steps + 1):
@@ -384,6 +396,7 @@ def run_simulation(config: AppConfig) -> SimulationResult:
             config.modes.fallback_on,
             prev_fb,
             trust_logs,
+            all_alerts,
         )
         total_alerts += step_alerts
         total_switches += step_switches
@@ -402,12 +415,21 @@ def run_simulation(config: AppConfig) -> SimulationResult:
     attack_log_path: Path | None = None
     security_log_path: Path | None = None
     trust_log_path: Path | None = None
+    detection_table_path: Path | None = None
     sec_tag = "secured_" if secured else ""
     atk_tag = "attacked" if config.attacks.enabled else "baseline"
+    windows = [
+        AttackWindow(e.target_vehicle_id, e.attack_type, e.start_time, e.end_time)
+        for e in scheduler.schedule
+    ]
+    mean_rec, _ = compute_stability_recovery(df, windows)
     if config.output.save_csv:
         csv_path = out_dir / f"{sec_tag}{atk_tag}.csv"
         df.to_csv(csv_path, index=False)
         attack_log_path = scheduler.export_log(out_dir / "attack_log.csv")
+        if Path(attack_log_path).exists():
+            windows = extract_attack_windows(attack_log_path)
+            mean_rec, _ = compute_stability_recovery(df, windows)
         security_log_path = out_dir / "security_log.csv"
         sec_cols = ["time", "path", "sender_id", "receiver_id", "epoch", "seq", "accepted", "reject_reason"]
         pd.DataFrame(sec.logs if sec is not None else [], columns=sec_cols).to_csv(
@@ -419,6 +441,14 @@ def run_simulation(config: AppConfig) -> SimulationResult:
             "controller_before", "controller_after", "reason",
         ]
         pd.DataFrame(trust_logs, columns=trust_cols).to_csv(trust_log_path, index=False)
+        detection_table_path = out_dir / "detection_table.csv"
+        det_df = compute_detection_table(
+            all_alerts,
+            windows,
+            times=df["time"].tolist(),
+            n_vehicles=n_followers,
+        )
+        det_df.to_csv(detection_table_path, index=False)
     if config.output.save_plots:
         _save_plots(df, n_followers, out_dir, prefix=f"{sec_tag}{atk_tag}_")
 
@@ -440,15 +470,36 @@ def run_simulation(config: AppConfig) -> SimulationResult:
         attack_log_path=str(attack_log_path) if attack_log_path else None,
         security_log_path=str(security_log_path) if security_log_path else None,
         trust_log_path=str(trust_log_path) if trust_log_path else None,
+        detection_table_path=str(detection_table_path) if detection_table_path else None,
         reject_counts=dict(sec.reject_counts) if sec is not None else {},
         controller_switches=total_switches,
+        alerts=tuple(all_alerts),
+        stability_recovery_s=mean_rec,
+    )
+
+
+_CONFIG_PRESETS: dict[str, tuple[bool, bool, bool]] = {
+    "none": (False, False, False),
+    "crypto": (True, False, False),
+    "crypto_ids": (True, True, False),
+    "full": (True, True, True),
+}
+
+
+def apply_config_preset(cfg: AppConfig, preset: str) -> AppConfig:
+    """Apply ``none``/``crypto``/``crypto_ids``/``full`` mode flags to ``cfg``."""
+    sec_on, ids_on, fb_on = _CONFIG_PRESETS[preset]
+    return replace(
+        cfg,
+        modes=replace(cfg.modes, security_on=sec_on, ids_on=ids_on, fallback_on=fb_on),
     )
 
 
 def _parse_args() -> argparse.Namespace:
     """Parse CLI arguments for simulation runs."""
     parser = argparse.ArgumentParser(description="Run secure-platoon simulation.")
-    parser.add_argument("--config", default="config.yaml", help="Path to config YAML.")
+    parser.add_argument("--config-file", default="config.yaml", help="Path to config YAML.")
+    parser.add_argument("--config", choices=["none", "crypto", "crypto_ids", "full"], default=None)
     parser.add_argument("--attacks", choices=["on", "off"], default=None)
     parser.add_argument("--security", choices=["on", "off"], default=None)
     parser.add_argument("--ids", choices=["on", "off"], default=None)
@@ -460,7 +511,9 @@ def _parse_args() -> argparse.Namespace:
 def main() -> None:
     """CLI entry point for running a single configured simulation."""
     args = _parse_args()
-    cfg = load_config(args.config)
+    cfg = load_config(args.config_file)
+    if args.config is not None:
+        cfg = apply_config_preset(cfg, args.config)
     if args.attacks is not None:
         cfg = replace(cfg, attacks=replace(cfg.attacks, enabled=(args.attacks == "on")))
     if args.security is not None:
