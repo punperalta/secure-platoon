@@ -7,7 +7,7 @@
 - [x] Step 3b
 - [x] Step 3c
 - [x] Step 3d
-- [ ] Step 4a
+- [x] Step 4a
 - [ ] Step 4b
 - [ ] Step 4c
 - [ ] Step 5
@@ -88,3 +88,13 @@ None.
   - `.\venv\Scripts\pytest.exe -v`
 - **Known bugs:** None. Under `security_on=True` without IDS/fallback (Steps 4a–4c), rejected beacons are safely dropped rather than consumed, so CACC holds the last valid predecessor acceleration until a fresh valid beacon arrives.
 - **Next step:** Step 4a
+
+### Step 4a — Rule-based IDS engine (detection rules only)
+- **Status:** DONE
+- **What was built:** Added per-rule IDS thresholds (`crypto_reject_threshold`, `replay_reject_threshold`, `max_implied_accel`, `max_gap_mismatch`, `silence_periods`, `rate_window_s`, `max_beacons_in_window`) to `config.yaml` and `IDSConfig` in `src/config.py`. Implemented `Alert(time, vehicle_id, rule_name, severity)`, `BeaconObservation`, and `RuleBasedIDS` (`IDS` alias) in `src/ids.py` with explicit radar sensor-model documentation and 6 rules: `crypto_reject`, `replay`, `physical_plausibility`, `cross_check` (dead-reckoned beacon gap vs. on-board radar gap), `silence`, and `rate_anomaly`. Added 7 unit tests (6 positive + 1 normal negative) in `tests/test_ids.py` and verified 0 false positives across 10 clean seeds (`42..51`).
+- **Files touched:** `config.yaml`, `src/config.py`, `src/ids.py`, `tests/test_ids.py`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\pytest.exe -v tests/test_ids.py`
+  - `.\venv\Scripts\pytest.exe -v`
+- **Known bugs:** None.
+- **Next step:** Step 4b

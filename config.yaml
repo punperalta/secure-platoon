@@ -65,13 +65,20 @@ attacks:
   dos_rate_hz: 200.0      # Flooding rate for DoS attacks (beacons/s)
 
 ids:
-  max_accel_jump: 4.0     # Max plausible acceleration change between consecutive beacons (m/s^2)
-  max_speed_diff: 5.0     # Max plausible speed discrepancy vs kinematics (m/s)
-  max_pos_error: 3.0      # Max plausible position discrepancy vs kinematic prediction (m)
-  min_beacon_interval: 0.02  # Minimum expected inter-beacon arrival interval (seconds)
-  max_seq_gap: 5          # Max allowed sequence number jump before flagging anomaly
-  anomaly_window: 5       # Sliding window size for consecutive/rate-based alerts
-  fallback_trigger_count: 3  # Alerts required to trigger fallback to local radar ACC
+  crypto_reject_threshold: 1   # Rule 1: crypto rejections per step to emit alert
+  replay_reject_threshold: 1   # Rule 2: replay/stale rejections per step to emit alert
+  max_implied_accel: 5.5       # Rule 3a: max implied |dv/dt| between beacons (m/s^2)
+  max_pos_error: 3.0           # Rule 3b: max position jump margin beyond speed*dt (m)
+  max_gap_mismatch: 2.0        # Rule 4: max |reported_gap - radar_gap| cross-check diff (m)
+  silence_periods: 3           # Rule 5: missed beacon periods before silence alert
+  rate_window_s: 1.0           # Rule 6: sliding time window for beacon rate check (seconds)
+  max_beacons_in_window: 15    # Rule 6: max beacons from one sender within rate_window_s
+  max_accel_jump: 4.0          # Max plausible acceleration change between consecutive beacons (m/s^2)
+  max_speed_diff: 5.0          # Max plausible speed discrepancy vs kinematics (m/s)
+  min_beacon_interval: 0.02    # Minimum expected inter-beacon arrival interval (seconds)
+  max_seq_gap: 5               # Max allowed sequence number jump before flagging anomaly
+  anomaly_window: 5            # Sliding window size for consecutive/rate-based alerts
+  fallback_trigger_count: 3    # Alerts required to trigger fallback to local radar ACC
 
 modes:
   security_on: true       # Enable PKI certs, signatures, encryption, freshness, and key ratchet

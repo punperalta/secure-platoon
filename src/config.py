@@ -110,6 +110,13 @@ class IDSConfig:
     max_seq_gap: int
     anomaly_window: int
     fallback_trigger_count: int
+    crypto_reject_threshold: int = 1
+    replay_reject_threshold: int = 1
+    max_implied_accel: float = 5.5
+    max_gap_mismatch: float = 2.0
+    silence_periods: int = 3
+    rate_window_s: float = 1.0
+    max_beacons_in_window: int = 15
 
 
 @dataclass(frozen=True)
