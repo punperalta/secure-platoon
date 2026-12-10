@@ -12,7 +12,7 @@
 - [x] Step 4c
 - [x] Step 5
 - [x] Step 6
-- [ ] Step 7
+- [x] Step 7
 
 ## Known bugs
 None.
@@ -138,3 +138,13 @@ None.
   - `.\venv\Scripts\python.exe experiments/plots.py`
 - **Known bugs:** None. With `--quick` (3 seeds), paired Wilcoxon tests (`none` vs. `full`) are not statistically significant (`p = 1.0000` for collisions, `p = 0.5000` for min gap, `p = 0.7500` for spacing RMS); run `--seeds 20` for full sample size.
 - **Next step:** Step 7
+
+### Step 7 — Documentation, Makefile, and IEEE conference paper outline
+- **Status:** DONE
+- **What was built:** Created `Makefile` (`run`, `test`, `dashboard` targets); updated `README.md` with Mermaid architecture diagram (CA/RSU, leader, followers, attacker, IDS, controller, data flow), setup/Makefile instructions, observed 3-seed results summary table from `results/summary.csv`, and an explicit Limitations section; created 6-page IEEE conference outline in `paper/outline.md` referencing real result CSVs and figure filenames with `[X]` placeholders for final full-run metrics. Zero code files modified.
+- **Files touched:** `Makefile`, `README.md`, `paper/outline.md`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\pytest.exe -v`
+  - `make test` (when `make` and activated `venv` are on `PATH`)
+- **Known bugs:** None.
+- **Next step:** Complete (run `python experiments/run_all.py --seeds 20 && python experiments/plots.py` to populate full 20-seed paper metrics).
