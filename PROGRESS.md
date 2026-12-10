@@ -3,7 +3,7 @@
 ## Step Checklist
 - [x] Step 1
 - [x] Step 2
-- [ ] Step 3a
+- [x] Step 3a
 - [ ] Step 3b
 - [ ] Step 3c
 - [ ] Step 3d
@@ -48,3 +48,13 @@ None.
   - `.\venv\Scripts\pytest.exe`
 - **Known bugs:** None (`tests/test_security.py` still has 4 skipped stubs from Step 0). With current `config.yaml` attack parameters (`bias_accel: 2.5`, `num_events: 10`, `max_duration_s: 6.0`), attacks double spacing-error RMS and shrink min gap to ~6.77 m but cause 0 collisions.
 - **Next step:** Step 3a
+
+### Step 3a — CA/RSU, vehicle certificates, and Ed25519 beacon signing
+- **Status:** DONE
+- **What was built:** Implemented `RejectReason` enum (`BAD_SIG`, `BAD_CERT`, `REVOKED`, `STALE`, `REPLAY_SEQ`, `DECRYPT_FAIL`, `UNKNOWN_EPOCH`), `CertificateAuthority` (`RSU` alias) with Ed25519 root keypair, serial-tracked `VehicleCertificate` issuance (`vehicle_id`, `public_key_bytes`, `valid_from`, `valid_to`, `serial`, `ca_signature`), revocation list, and `verify_cert`/`check_cert`; implemented `VehicleIdentity`, `sign_beacon`, `verify_beacon_sig`, and `verify_beacon_sig_reason` using canonical `Beacon.to_bytes()` serialization; added 5 non-trivial security tests in `tests/test_security.py` without touching `src/simulate.py`.
+- **Files touched:** `src/security.py`, `tests/test_security.py`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\pytest.exe -v tests/test_security.py`
+  - `.\venv\Scripts\pytest.exe -v`
+- **Known bugs:** None.
+- **Next step:** Step 3b
