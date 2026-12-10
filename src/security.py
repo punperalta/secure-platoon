@@ -10,13 +10,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import os
 import struct
 
-from cryptography.exceptions import InvalidSignature
+from cryptography.exceptions import InvalidSignature, InvalidTag
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (
     Ed25519PrivateKey,
     Ed25519PublicKey,
 )
+from cryptography.hazmat.primitives.asymmetric.x25519 import (
+    X25519PrivateKey,
+    X25519PublicKey,
+)
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.serialization import (
     Encoding,
     PublicFormat,
@@ -251,15 +259,15 @@ class KeyRatchet:
 
 
 class SecurityManager:
-    """End-to-end beacon protection, freshness validation, and verification (Step 3b/3c)."""
+    """End-to-end beacon protection, freshness validation, and verification (Step 3c)."""
 
     def __init__(self, config: SecurityConfig, ca: CertificateAuthority) -> None:
         """Initialize security manager with freshness and ratchet settings."""
-        raise NotImplementedError("SecurityManager is implemented in Step 3b/3c.")
+        raise NotImplementedError("SecurityManager is implemented in Step 3c.")
 
     def protect_beacon(self, beacon: Beacon, sender_id: int) -> bytes:
         """Encrypt, sign, and serialize a :class:`Beacon` into a secure envelope."""
-        raise NotImplementedError("SecurityManager is implemented in Step 3b/3c.")
+        raise NotImplementedError("SecurityManager is implemented in Step 3c.")
 
     def verify_and_decrypt(
         self,
@@ -267,4 +275,195 @@ class SecurityManager:
         current_time: float,
     ) -> tuple[bool, Beacon | None, str]:
         """Verify cert, signature, freshness, and decrypt a received payload."""
-        raise NotImplementedError("SecurityManager is implemented in Step 3b/3c.")
+        raise NotImplementedError("SecurityManager is implemented in Step 3c.")
+
+
+_AEAD_INFO = b"secure-platoon-beacon-aead-v1"
+_RATCHET_INFO = b"secure-platoon-epoch-ratchet-v1"
+_AAD_STRUCT = struct.Struct("!QI")
+_PLAIN_HEADER_STRUCT = struct.Struct("!III")
+_CERT_PACK_STRUCT = struct.Struct("!IQddII")
+
+
+@dataclass(frozen=True)
+class SealedBeacon:
+    """Encrypted beacon payload produced by :func:`seal`."""
+
+    ephemeral_pubkey: bytes
+    nonce: bytes
+    ciphertext: bytes
+    epoch_id: int
+    sender_id: int
+
+
+@dataclass(frozen=True)
+class OpenResult:
+    """Result of opening a :class:`SealedBeacon`."""
+
+    ok: bool
+    beacon: Beacon | None
+    signature: bytes | None
+    cert_ref: VehicleCertificate | bytes | None
+    reason: RejectReason | None
+
+
+def _derive_aead_key(shared_secret: bytes, epoch_id: int) -> bytes:
+    """Derive an AES-256-GCM key from an X25519 shared secret via HKDF-SHA256."""
+    hkdf = HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=struct.pack("!Q", epoch_id),
+        info=_AEAD_INFO,
+    )
+    return hkdf.derive(shared_secret)
+
+
+def _aad_bytes(epoch_id: int, sender_id: int) -> bytes:
+    """Bind ``epoch_id`` and ``sender_id`` as AES-GCM associated data."""
+    return b"AADv1:" + _AAD_STRUCT.pack(epoch_id, sender_id)
+
+
+def _encode_cert_ref(cert_ref: VehicleCertificate | bytes) -> bytes:
+    """Encode a ``VehicleCertificate`` or opaque ``bytes`` reference."""
+    if isinstance(cert_ref, VehicleCertificate):
+        header = _CERT_PACK_STRUCT.pack(
+            cert_ref.vehicle_id,
+            cert_ref.serial,
+            cert_ref.valid_from,
+            cert_ref.valid_to,
+            len(cert_ref.public_key_bytes),
+            len(cert_ref.ca_signature),
+        )
+        return b"\x01" + header + cert_ref.public_key_bytes + cert_ref.ca_signature
+    return b"\x00" + bytes(cert_ref)
+
+
+def _decode_cert_ref(raw: bytes) -> VehicleCertificate | bytes:
+    """Decode a serialized ``VehicleCertificate`` or raw ``bytes`` reference."""
+    if not raw:
+        raise ValueError("Empty cert_ref payload")
+    tag, body = raw[0], raw[1:]
+    if tag == 0:
+        return body
+    if tag != 1:
+        raise ValueError("Unknown cert_ref tag")
+    vid, serial, vf, vt, pk_len, sig_len = _CERT_PACK_STRUCT.unpack_from(body, 0)
+    offset = _CERT_PACK_STRUCT.size
+    pk = body[offset : offset + pk_len]
+    sig = body[offset + pk_len : offset + pk_len + sig_len]
+    if len(pk) != pk_len or len(sig) != sig_len or offset + pk_len + sig_len != len(body):
+        raise ValueError("Malformed serialized certificate")
+    return VehicleCertificate(vid, pk, vf, vt, serial, sig)
+
+
+class LeaderKeyManager:
+    """Manages the leader's current-epoch X25519 decryption key and one-way ratchet.
+
+    Forward secrecy scope (honest guarantees and limits):
+        Stealing the current epoch's private key does **not** reveal traffic
+        from earlier epochs, because earlier private keys are deleted and
+        overwritten on :meth:`advance_epoch` and cannot be derived backward
+        through the one-way HKDF-SHA256 ratchet. Forward secrecy does **not**
+        protect traffic encrypted under the current epoch, and compromising the
+        leader before a ratchet exposes that active epoch.
+    """
+
+    def __init__(
+        self,
+        rng: np.random.Generator | None = None,
+        initial_epoch: int = 0,
+    ) -> None:
+        """Initialize epoch ``initial_epoch`` with an X25519 keypair."""
+        seed = rng.bytes(32) if rng is not None else os.urandom(32)
+        self._priv_bytes = bytearray(seed)
+        self._priv_key = X25519PrivateKey.from_private_bytes(bytes(self._priv_bytes))
+        self.current_epoch = initial_epoch
+        self.public_key_bytes: bytes = self._priv_key.public_key().public_bytes(
+            Encoding.Raw, PublicFormat.Raw
+        )
+        self.processed_ciphertexts: list[bytes] = []
+
+    def advance_epoch(self) -> bytes:
+        """Derive the next epoch's key via one-way HKDF and wipe the old key."""
+        next_epoch = self.current_epoch + 1
+        hkdf = HKDF(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=struct.pack("!Q", next_epoch),
+            info=_RATCHET_INFO,
+        )
+        next_seed = hkdf.derive(bytes(self._priv_bytes))
+        for i in range(len(self._priv_bytes)):
+            self._priv_bytes[i] = 0
+        self._priv_key = X25519PrivateKey.from_private_bytes(next_seed)
+        self._priv_bytes = bytearray(next_seed)
+        self.current_epoch = next_epoch
+        self.public_key_bytes = self._priv_key.public_key().public_bytes(
+            Encoding.Raw, PublicFormat.Raw
+        )
+        return self.public_key_bytes
+
+    def exchange(self, ephemeral_pubkey: bytes) -> bytes:
+        """Perform X25519 ECDH with a sender's ephemeral public key."""
+        peer_pub = X25519PublicKey.from_public_bytes(ephemeral_pubkey)
+        return self._priv_key.exchange(peer_pub)
+
+
+def seal(
+    beacon: Beacon,
+    signature: bytes,
+    cert_ref: VehicleCertificate | bytes,
+    leader_epoch_pubkey: bytes | X25519PublicKey,
+    epoch_id: int,
+    rng: np.random.Generator | None = None,
+) -> SealedBeacon:
+    """Encrypt ``(beacon, signature, cert_ref)`` for ``leader_epoch_pubkey``."""
+    peer_pub = (
+        X25519PublicKey.from_public_bytes(leader_epoch_pubkey)
+        if isinstance(leader_epoch_pubkey, bytes)
+        else leader_epoch_pubkey
+    )
+    eph_seed = rng.bytes(32) if rng is not None else os.urandom(32)
+    eph_priv = X25519PrivateKey.from_private_bytes(eph_seed)
+    eph_pub_bytes = eph_priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+    shared = eph_priv.exchange(peer_pub)
+    aes_key = _derive_aead_key(shared, epoch_id)
+
+    beacon_bytes = beacon.to_bytes()
+    cert_bytes = _encode_cert_ref(cert_ref)
+    header = _PLAIN_HEADER_STRUCT.pack(len(beacon_bytes), len(signature), len(cert_bytes))
+    plaintext = header + beacon_bytes + signature + cert_bytes
+
+    nonce = rng.bytes(12) if rng is not None else os.urandom(12)
+    aad = _aad_bytes(epoch_id, beacon.sender_id)
+    ciphertext = AESGCM(aes_key).encrypt(nonce, plaintext, aad)
+    return SealedBeacon(
+        ephemeral_pubkey=eph_pub_bytes,
+        nonce=nonce,
+        ciphertext=ciphertext,
+        epoch_id=epoch_id,
+        sender_id=beacon.sender_id,
+    )
+
+
+def open(sealed: SealedBeacon, key_manager: LeaderKeyManager) -> OpenResult:
+    """Decrypt a :class:`SealedBeacon` using ``key_manager``'s current epoch key."""
+    if sealed.epoch_id != key_manager.current_epoch:
+        return OpenResult(False, None, None, None, RejectReason.UNKNOWN_EPOCH)
+    try:
+        shared = key_manager.exchange(sealed.ephemeral_pubkey)
+        aes_key = _derive_aead_key(shared, sealed.epoch_id)
+        aad = _aad_bytes(sealed.epoch_id, sealed.sender_id)
+        plaintext = AESGCM(aes_key).decrypt(sealed.nonce, sealed.ciphertext, aad)
+        b_len, s_len, c_len = _PLAIN_HEADER_STRUCT.unpack_from(plaintext, 0)
+        off = _PLAIN_HEADER_STRUCT.size
+        b_bytes = plaintext[off : off + b_len]
+        s_bytes = plaintext[off + b_len : off + b_len + s_len]
+        c_bytes = plaintext[off + b_len + s_len : off + b_len + s_len + c_len]
+        if len(plaintext) != off + b_len + s_len + c_len:
+            return OpenResult(False, None, None, None, RejectReason.DECRYPT_FAIL)
+        beacon = Beacon.from_bytes(b_bytes)
+        cert_ref = _decode_cert_ref(c_bytes)
+    except (InvalidTag, ValueError, struct.error):
+        return OpenResult(False, None, None, None, RejectReason.DECRYPT_FAIL)
+    return OpenResult(True, beacon, s_bytes, cert_ref, None)

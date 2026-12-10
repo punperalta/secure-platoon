@@ -9,8 +9,11 @@ import numpy as np
 from src.beacon import Beacon
 from src.security import (
     CertificateAuthority,
+    LeaderKeyManager,
     RejectReason,
     VehicleIdentity,
+    open as open_sealed_beacon,
+    seal,
     sign_beacon,
     verify_beacon_sig,
     verify_beacon_sig_reason,
@@ -113,3 +116,106 @@ def test_revoked_cert_rejected() -> None:
     assert ok is False
     assert reason is RejectReason.REVOKED
     assert verify_beacon_sig(beacon, sig, identity.cert, ca, now=10.0) is False
+
+
+def test_seal_open_roundtrip() -> None:
+    """Sealing and opening recovers exact beacon, signature, and certificate."""
+    rng = np.random.default_rng(303)
+    ca = CertificateAuthority(cert_validity_s=100.0, rng=rng)
+    identity = VehicleIdentity.create(1, ca, valid_from=0.0, valid_to=100.0, rng=rng)
+    km = LeaderKeyManager(rng=rng, initial_epoch=0)
+    beacon = Beacon(sender_id=1, seq=12, timestamp=15.0, position=210.5, speed=21.5, accel=0.2)
+    sig = sign_beacon(beacon, identity)
+
+    sealed = seal(beacon, sig, identity.cert, km.public_key_bytes, km.current_epoch, rng=rng)
+    res = open_sealed_beacon(sealed, km)
+
+    assert res.ok is True
+    assert res.reason is None
+    assert res.beacon == beacon
+    assert res.signature == sig
+    assert res.cert_ref == identity.cert
+    assert verify_beacon_sig(res.beacon, res.signature, res.cert_ref, ca, now=15.0) is True
+
+
+def test_tampered_ciphertext_fails() -> None:
+    """Tampering ciphertext or AAD-bound sender_id fails with DECRYPT_FAIL."""
+    rng = np.random.default_rng(404)
+    ca = CertificateAuthority(cert_validity_s=100.0, rng=rng)
+    identity = VehicleIdentity.create(1, ca, valid_from=0.0, valid_to=100.0, rng=rng)
+    km = LeaderKeyManager(rng=rng, initial_epoch=0)
+    beacon = Beacon(sender_id=1, seq=3, timestamp=5.0, position=80.0, speed=20.0, accel=0.0)
+    sig = sign_beacon(beacon, identity)
+
+    sealed = seal(beacon, sig, identity.cert, km.public_key_bytes, km.current_epoch, rng=rng)
+    bad_ct = bytearray(sealed.ciphertext)
+    bad_ct[0] ^= 0xFF
+    tampered = replace(sealed, ciphertext=bytes(bad_ct))
+
+    res = open_sealed_beacon(tampered, km)
+    assert res.ok is False
+    assert res.reason is RejectReason.DECRYPT_FAIL
+
+    spoofed_aad = replace(sealed, sender_id=2)
+    res_aad = open_sealed_beacon(spoofed_aad, km)
+    assert res_aad.ok is False
+    assert res_aad.reason is RejectReason.DECRYPT_FAIL
+
+
+def test_wrong_epoch_fails() -> None:
+    """Sealed beacon tagged with a non-current epoch fails with UNKNOWN_EPOCH."""
+    rng = np.random.default_rng(505)
+    ca = CertificateAuthority(cert_validity_s=100.0, rng=rng)
+    identity = VehicleIdentity.create(1, ca, valid_from=0.0, valid_to=100.0, rng=rng)
+    km = LeaderKeyManager(rng=rng, initial_epoch=2)
+    beacon = Beacon(sender_id=1, seq=9, timestamp=12.0, position=95.0, speed=19.0, accel=-0.3)
+    sig = sign_beacon(beacon, identity)
+
+    sealed = seal(beacon, sig, identity.cert, km.public_key_bytes, epoch_id=99, rng=rng)
+    res = open_sealed_beacon(sealed, km)
+    assert res.ok is False
+    assert res.reason is RejectReason.UNKNOWN_EPOCH
+
+
+def test_advance_epoch_drops_old_key() -> None:
+    """After advance_epoch, previous-epoch ciphertexts can no longer be opened."""
+    rng = np.random.default_rng(606)
+    ca = CertificateAuthority(cert_validity_s=100.0, rng=rng)
+    identity = VehicleIdentity.create(1, ca, valid_from=0.0, valid_to=100.0, rng=rng)
+    km = LeaderKeyManager(rng=rng, initial_epoch=0)
+    old_pubkey = km.public_key_bytes
+    beacon = Beacon(sender_id=1, seq=1, timestamp=1.0, position=30.0, speed=20.0, accel=0.1)
+    sig = sign_beacon(beacon, identity)
+
+    old_sealed = seal(beacon, sig, identity.cert, old_pubkey, epoch_id=0, rng=rng)
+    assert open_sealed_beacon(old_sealed, km).ok is True
+
+    new_pubkey = km.advance_epoch()
+    assert km.current_epoch == 1
+    assert new_pubkey != old_pubkey
+
+    res_old = open_sealed_beacon(old_sealed, km)
+    assert res_old.ok is False
+    assert res_old.reason is RejectReason.UNKNOWN_EPOCH
+
+    relabelled = replace(old_sealed, epoch_id=1)
+    res_relabelled = open_sealed_beacon(relabelled, km)
+    assert res_relabelled.ok is False
+    assert res_relabelled.reason is RejectReason.DECRYPT_FAIL
+
+
+def test_nonces_unique_across_10000_seals() -> None:
+    """Every seal invocation uses a distinct 12-byte nonce across 10,000 seals."""
+    rng = np.random.default_rng(707)
+    ca = CertificateAuthority(cert_validity_s=100.0, rng=rng)
+    identity = VehicleIdentity.create(1, ca, valid_from=0.0, valid_to=100.0, rng=rng)
+    km = LeaderKeyManager(rng=rng, initial_epoch=0)
+    beacon = Beacon(sender_id=1, seq=0, timestamp=0.5, position=10.0, speed=20.0, accel=0.0)
+    sig = sign_beacon(beacon, identity)
+
+    nonces = {
+        seal(beacon, sig, b"cert1", km.public_key_bytes, 0, rng=rng).nonce
+        for _ in range(10_000)
+    }
+    assert len(nonces) == 10_000
+    assert all(len(n) == 12 for n in nonces)

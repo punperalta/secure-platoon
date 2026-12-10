@@ -4,7 +4,7 @@
 - [x] Step 1
 - [x] Step 2
 - [x] Step 3a
-- [ ] Step 3b
+- [x] Step 3b
 - [ ] Step 3c
 - [ ] Step 3d
 - [ ] Step 4a
@@ -58,3 +58,13 @@ None.
   - `.\venv\Scripts\pytest.exe -v`
 - **Known bugs:** None.
 - **Next step:** Step 3b
+
+### Step 3b — Encryption and epoch key ratchet
+- **Status:** DONE
+- **What was built:** Added `SealedBeacon`, `OpenResult`, `LeaderKeyManager` (with honest forward-secrecy docstring, one-way HKDF-SHA256 key ratcheting via `advance_epoch()`, and explicit zeroing/dropping of old epoch private key material), `seal()` (ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM with unique 12-byte nonce and `(epoch_id, sender_id)` AAD), and `open()` (`UNKNOWN_EPOCH` and `DECRYPT_FAIL` handling) to `src/security.py` without rewriting Step 3a code; added 5 unit tests in `tests/test_security.py` including 10,000-seal nonce uniqueness.
+- **Files touched:** `src/security.py`, `tests/test_security.py`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\pytest.exe -v tests/test_security.py`
+  - `.\venv\Scripts\pytest.exe -v`
+- **Known bugs:** None.
+- **Next step:** Step 3c
