@@ -14,6 +14,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from enum import Enum
 
 from src.beacon import Beacon
 from src.config import IDSConfig
@@ -219,3 +220,95 @@ class RuleBasedIDS:
 
 
 IDS = RuleBasedIDS
+
+
+class TrustState(str, Enum):
+    """Per-vehicle trust level maintained from IDS alerts."""
+
+    TRUSTED = "TRUSTED"
+    SUSPECT = "SUSPECT"
+    UNTRUSTED = "UNTRUSTED"
+
+
+@dataclass(frozen=True)
+class TrustTransition:
+    """Record of a vehicle trust state transition."""
+
+    time: float
+    vehicle_id: int
+    from_state: TrustState
+    to_state: TrustState
+    reason: str
+
+
+class TrustManager:
+    """Sliding-window trust state machine with clean-period recovery."""
+
+    def __init__(
+        self,
+        config: IDSConfig,
+        vehicle_ids: Sequence[int] | None = None,
+        n_followers: int = 5,
+    ) -> None:
+        """Initialize all monitored vehicles in ``TrustState.TRUSTED``."""
+        self._cfg = config
+        ids = tuple(vehicle_ids) if vehicle_ids is not None else tuple(range(n_followers))
+        self.states: dict[int, TrustState] = {vid: TrustState.TRUSTED for vid in ids}
+        self._windows: dict[int, deque[tuple[float, float]]] = {vid: deque() for vid in ids}
+        self._last_alert_time: dict[int, float] = {}
+        self._last_rule: dict[int, str] = {}
+
+    def update(self, t: float, alerts: Sequence[Alert]) -> list[TrustTransition]:
+        """Advance trust states at time ``t`` using newly emitted IDS alerts."""
+        for alert in alerts:
+            if alert.vehicle_id not in self.states:
+                continue
+            self._windows[alert.vehicle_id].append((alert.time, alert.severity))
+            prev_t = self._last_alert_time.get(alert.vehicle_id, -float("inf"))
+            if alert.time >= prev_t:
+                self._last_alert_time[alert.vehicle_id] = alert.time
+                self._last_rule[alert.vehicle_id] = alert.rule_name
+
+        transitions: list[TrustTransition] = []
+        cutoff = t - self._cfg.trust_window_s - 1e-12
+        for vid, cur in list(self.states.items()):
+            win = self._windows[vid]
+            while win and win[0][0] < cutoff:
+                win.popleft()
+            count = len(win)
+            total_sev = sum(sev for _, sev in win)
+
+            if (
+                count >= self._cfg.untrusted_alert_threshold
+                or total_sev >= self._cfg.untrusted_severity_threshold
+            ):
+                nxt = TrustState.UNTRUSTED
+                reason = self._last_rule.get(vid, "alert_threshold")
+            elif (
+                count >= self._cfg.suspect_alert_threshold
+                or total_sev >= self._cfg.suspect_severity_threshold
+            ):
+                nxt = TrustState.UNTRUSTED if cur is TrustState.UNTRUSTED else TrustState.SUSPECT
+                reason = self._last_rule.get(vid, "alert_threshold")
+            elif cur is not TrustState.TRUSTED:
+                last_at = self._last_alert_time.get(vid)
+                if last_at is not None and (t - last_at) >= self._cfg.recovery_clean_s - 1e-9:
+                    nxt = TrustState.TRUSTED
+                    win.clear()
+                    reason = "clean_recovery"
+                else:
+                    nxt = cur
+                    reason = ""
+            else:
+                nxt = TrustState.TRUSTED
+                reason = ""
+
+            if nxt is not cur:
+                self.states[vid] = nxt
+                transitions.append(TrustTransition(t, vid, cur, nxt, reason))
+        return transitions
+
+    def is_fallback_required(self, follower_id: int) -> bool:
+        """Return True when ``follower_id``'s predecessor is SUSPECT or UNTRUSTED."""
+        pred_state = self.states.get(follower_id - 1, TrustState.TRUSTED)
+        return pred_state in (TrustState.SUSPECT, TrustState.UNTRUSTED)

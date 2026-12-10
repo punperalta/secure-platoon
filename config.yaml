@@ -79,6 +79,12 @@ ids:
   max_seq_gap: 5               # Max allowed sequence number jump before flagging anomaly
   anomaly_window: 5            # Sliding window size for consecutive/rate-based alerts
   fallback_trigger_count: 3    # Alerts required to trigger fallback to local radar ACC
+  trust_window_s: 2.0          # Sliding window (s) for trust alert count & severity
+  suspect_alert_threshold: 2   # Window alerts to transition TRUSTED -> SUSPECT
+  suspect_severity_threshold: 2.0    # Window severity to transition TRUSTED -> SUSPECT
+  untrusted_alert_threshold: 5       # Window alerts to transition -> UNTRUSTED
+  untrusted_severity_threshold: 5.0  # Window severity to transition -> UNTRUSTED
+  recovery_clean_s: 3.0        # Clean seconds without alerts to recover -> TRUSTED
 
 modes:
   security_on: true       # Enable PKI certs, signatures, encryption, freshness, and key ratchet

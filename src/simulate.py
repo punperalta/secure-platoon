@@ -15,6 +15,7 @@ import pandas as pd
 from src.attacks import AttackScheduler
 from src.beacon import Beacon
 from src.config import AppConfig, load_config
+from src.ids import BeaconObservation, RuleBasedIDS, TrustManager
 from src.metrics import SimulationSummary
 from src.network import Packet, V2XChannel
 from src.platoon import Platoon, VehicleState
@@ -46,7 +47,9 @@ class SimulationResult:
     csv_path: str | None
     attack_log_path: str | None = None
     security_log_path: str | None = None
+    trust_log_path: str | None = None
     reject_counts: dict[str, int] = field(default_factory=dict)
+    controller_switches: int = 0
 
 
 @dataclass
@@ -157,11 +160,15 @@ def _process_received_packets(
     latest: dict[int, Beacon | None],
     sec: _SecurityContext | None,
     delta_T: float,
-) -> None:
-    """Process delivered V2X packets, rejecting invalid beacons when security is on."""
+) -> list[BeaconObservation]:
+    """Process delivered V2X packets and return follower-link IDS observations."""
+    obs: list[BeaconObservation] = []
     for pkt in packets:
         if sec is None:
-            latest[pkt.receiver_id] = Beacon.from_bytes(pkt.payload)
+            b = Beacon.from_bytes(pkt.payload)
+            latest[pkt.receiver_id] = b
+            if pkt.receiver_id > 0:
+                obs.append(BeaconObservation(pkt.sender_id, now, True, b, None))
             continue
         if pkt.receiver_id == 0:
             try:
@@ -202,10 +209,12 @@ def _process_received_packets(
                     "reject_reason": reason_str,
                 }
             )
+            obs.append(BeaconObservation(pkt.sender_id, now, ok, beacon, reason))
             if ok and beacon is not None:
                 latest[pkt.receiver_id] = beacon
             elif reason is not None:
                 sec.reject_counts[reason.value] += 1
+    return obs
 
 
 def _record_row(
@@ -259,8 +268,63 @@ def _save_plots(
     plt.close(fig)
 
 
+def _evaluate_ids_and_fallback(
+    t: float,
+    obs: list[BeaconObservation],
+    platoon: Platoon,
+    vehicle_length: float,
+    ids: RuleBasedIDS | None,
+    trust_mgr: TrustManager | None,
+    fallback_enabled: bool,
+    prev_fallback: dict[int, bool],
+    trust_logs: list[dict[str, object]],
+) -> tuple[dict[int, bool], int, int]:
+    """Run IDS + trust transitions and return fallback map, alert count, switch count."""
+    if ids is None or trust_mgr is None:
+        return {fid: False for fid in prev_fallback}, 0, 0
+    radar_gaps = {
+        i: platoon.vehicles[i - 1].state.position - platoon.vehicles[i].state.position - vehicle_length
+        for i in range(1, len(platoon.vehicles))
+    }
+    alerts = ids.step(t, obs, radar_gaps)
+    for tr in trust_mgr.update(t, alerts):
+        trust_logs.append(
+            {
+                "time": tr.time,
+                "event_type": "trust_change",
+                "vehicle_id": tr.vehicle_id,
+                "from_state": tr.from_state.value,
+                "to_state": tr.to_state.value,
+                "controller_before": "",
+                "controller_after": "",
+                "reason": tr.reason,
+            }
+        )
+    switches = 0
+    next_fb: dict[int, bool] = {}
+    for fid in range(1, len(platoon.vehicles)):
+        fb = fallback_enabled and trust_mgr.is_fallback_required(fid)
+        next_fb[fid] = fb
+        if fb != prev_fallback[fid]:
+            switches += 1
+            pred_state = trust_mgr.states[fid - 1].value
+            trust_logs.append(
+                {
+                    "time": t,
+                    "event_type": "controller_switch",
+                    "vehicle_id": fid,
+                    "from_state": pred_state,
+                    "to_state": pred_state,
+                    "controller_before": "acc" if prev_fallback[fid] else "cacc",
+                    "controller_after": "acc" if fb else "cacc",
+                    "reason": "predecessor_untrusted" if fb else "predecessor_recovered",
+                }
+            )
+    return next_fb, len(alerts), switches
+
+
 def run_simulation(config: AppConfig) -> SimulationResult:
-    """Execute a platoon simulation with optional attacks and cryptographic security."""
+    """Execute a platoon simulation with optional attacks, security, IDS, and fallback."""
     rng = create_rng(config.simulation.seed)
     profile = config.network.profiles[config.network.active_profile]
     channel = V2XChannel(profile, rng)
@@ -272,13 +336,32 @@ def run_simulation(config: AppConfig) -> SimulationResult:
         channel.set_hook(lambda pkt: scheduler.on_packet(pkt, secured=secured))
 
     sec = _init_security_context(config, rng) if secured else None
-    platoon = Platoon(config.simulation.n_followers, config.platoon)
+    n_followers = config.simulation.n_followers
+    ids = (
+        RuleBasedIDS(
+            config.ids,
+            vehicle_length=config.platoon.vehicle_length,
+            beacon_period=config.simulation.beacon_period,
+            n_followers=n_followers,
+            monitored_vehicles=tuple(range(n_followers)),
+        )
+        if config.modes.ids_on
+        else None
+    )
+    trust_mgr = (
+        TrustManager(config.ids, vehicle_ids=tuple(range(n_followers)), n_followers=n_followers)
+        if config.modes.ids_on
+        else None
+    )
+
+    platoon = Platoon(n_followers, config.platoon)
     dt = config.simulation.dt
     n_steps = int(round(config.simulation.sim_duration / dt))
     beacon_steps = max(1, int(round(config.simulation.beacon_period / dt)))
-    latest: dict[int, Beacon | None] = {i: None for i in range(1, config.simulation.n_followers + 1)}
-    rows, all_gaps, all_errors = [], [], []
-    seq = 0
+    latest: dict[int, Beacon | None] = {i: None for i in range(1, n_followers + 1)}
+    prev_fb: dict[int, bool] = {i: False for i in range(1, n_followers + 1)}
+    rows, all_gaps, all_errors, trust_logs = [], [], [], []
+    seq, total_alerts, total_switches, fb_steps = 0, 0, 0, 0
 
     for step_idx in range(n_steps + 1):
         t = round(step_idx * dt, 9)
@@ -288,10 +371,25 @@ def run_simulation(config: AppConfig) -> SimulationResult:
         if step_idx % beacon_steps == 0:
             _broadcast_beacons(t, seq, platoon, channel, sec, rng)
             seq += 1
-        _process_received_packets(
+        obs = _process_received_packets(
             channel.receive(t), t, latest, sec, config.security.delta_T
         )
-        states = platoon.step(t, dt, latest, {})
+        prev_fb, step_alerts, step_switches = _evaluate_ids_and_fallback(
+            t,
+            obs,
+            platoon,
+            config.platoon.vehicle_length,
+            ids,
+            trust_mgr,
+            config.modes.fallback_on,
+            prev_fb,
+            trust_logs,
+        )
+        total_alerts += step_alerts
+        total_switches += step_switches
+        fb_steps += sum(1 for v in prev_fb.values() if v)
+
+        states = platoon.step(t, dt, latest, prev_fb)
         row, gaps, errors = _record_row(t, states, config)
         rows.append(row)
         all_gaps.extend(gaps)
@@ -303,6 +401,7 @@ def run_simulation(config: AppConfig) -> SimulationResult:
     csv_path: Path | None = None
     attack_log_path: Path | None = None
     security_log_path: Path | None = None
+    trust_log_path: Path | None = None
     sec_tag = "secured_" if secured else ""
     atk_tag = "attacked" if config.attacks.enabled else "baseline"
     if config.output.save_csv:
@@ -314,26 +413,35 @@ def run_simulation(config: AppConfig) -> SimulationResult:
         pd.DataFrame(sec.logs if sec is not None else [], columns=sec_cols).to_csv(
             security_log_path, index=False
         )
+        trust_log_path = out_dir / "trust_log.csv"
+        trust_cols = [
+            "time", "event_type", "vehicle_id", "from_state", "to_state",
+            "controller_before", "controller_after", "reason",
+        ]
+        pd.DataFrame(trust_logs, columns=trust_cols).to_csv(trust_log_path, index=False)
     if config.output.save_plots:
-        _save_plots(df, config.simulation.n_followers, out_dir, prefix=f"{sec_tag}{atk_tag}_")
+        _save_plots(df, n_followers, out_dir, prefix=f"{sec_tag}{atk_tag}_")
 
     err_arr = np.asarray(all_errors, dtype=float)
     pdr = channel.delivered_count / channel.sent_count if channel.sent_count else 1.0
+    total_foll_steps = max(1, (n_steps + 1) * n_followers)
     summary = SimulationSummary(
         min_inter_vehicle_gap=float(min(all_gaps)),
         collision_count=len(platoon.collisions),
         rms_spacing_error=float(np.sqrt(np.mean(err_arr**2))),
         max_spacing_error=float(np.max(np.abs(err_arr))),
         packet_delivery_ratio=pdr,
-        ids_alert_count=0,
-        fallback_ratio=0.0,
+        ids_alert_count=total_alerts,
+        fallback_ratio=fb_steps / total_foll_steps,
     )
     return SimulationResult(
         summary=summary,
         csv_path=str(csv_path) if csv_path else None,
         attack_log_path=str(attack_log_path) if attack_log_path else None,
         security_log_path=str(security_log_path) if security_log_path else None,
+        trust_log_path=str(trust_log_path) if trust_log_path else None,
         reject_counts=dict(sec.reject_counts) if sec is not None else {},
+        controller_switches=total_switches,
     )
 
 
@@ -343,6 +451,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--config", default="config.yaml", help="Path to config YAML.")
     parser.add_argument("--attacks", choices=["on", "off"], default=None)
     parser.add_argument("--security", choices=["on", "off"], default=None)
+    parser.add_argument("--ids", choices=["on", "off"], default=None)
+    parser.add_argument("--fallback", choices=["on", "off"], default=None)
     parser.add_argument("--seed", type=int, default=None)
     return parser.parse_args()
 
@@ -355,6 +465,10 @@ def main() -> None:
         cfg = replace(cfg, attacks=replace(cfg.attacks, enabled=(args.attacks == "on")))
     if args.security is not None:
         cfg = replace(cfg, modes=replace(cfg.modes, security_on=(args.security == "on")))
+    if args.ids is not None:
+        cfg = replace(cfg, modes=replace(cfg.modes, ids_on=(args.ids == "on")))
+    if args.fallback is not None:
+        cfg = replace(cfg, modes=replace(cfg.modes, fallback_on=(args.fallback == "on")))
     if args.seed is not None:
         cfg = replace(cfg, simulation=replace(cfg.simulation, seed=args.seed))
     result = run_simulation(cfg)
@@ -363,6 +477,7 @@ def main() -> None:
         f"Collisions: {s.collision_count} | "
         f"Min gap: {s.min_inter_vehicle_gap:.3f} m | "
         f"Spacing-error RMS: {s.rms_spacing_error:.4f} m | "
+        f"Switches: {result.controller_switches} | "
         f"Rejects: {result.reject_counts}"
     )
 

@@ -8,7 +8,7 @@
 - [x] Step 3c
 - [x] Step 3d
 - [x] Step 4a
-- [ ] Step 4b
+- [x] Step 4b
 - [ ] Step 4c
 - [ ] Step 5
 - [ ] Step 6
@@ -98,3 +98,13 @@ None.
   - `.\venv\Scripts\pytest.exe -v`
 - **Known bugs:** None.
 - **Next step:** Step 4b
+
+### Step 4b — Trust state machine and ACC fallback
+- **Status:** DONE
+- **What was built:** Added trust-window and recovery parameters (`trust_window_s`, `suspect_alert_threshold`, `suspect_severity_threshold`, `untrusted_alert_threshold`, `untrusted_severity_threshold`, `recovery_clean_s`) to `config.yaml` and `IDSConfig` in `src/config.py`. Implemented `TrustState` (`TRUSTED` -> `SUSPECT` -> `UNTRUSTED`), `TrustTransition`, and `TrustManager` with sliding-window count/severity escalation and clean-period recovery in `src/ids.py` without modifying Step 4a rule logic. Integrated `ids_on` and `fallback_on` independently in `src/simulate.py` (`--ids on/off`, `--fallback on/off`), switching followers `CACC -> ACC` when their predecessor is `SUSPECT` or `UNTRUSTED` and back `ACC -> CACC` upon recovery, logging all trust transitions and controller switches to `results/trust_log.csv`. Added state/recovery unit tests in `tests/test_ids.py` and end-to-end fallback/flag integration tests in `tests/test_integration.py`, plus 3-seed `crypto+IDS+fallback` acceptance runs.
+- **Files touched:** `config.yaml`, `src/config.py`, `src/ids.py`, `src/simulate.py`, `tests/test_ids.py`, `tests/test_integration.py`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\python.exe -m src.simulate --attacks on --security on --ids on --fallback on --seed 42`
+  - `.\venv\Scripts\pytest.exe -v`
+- **Known bugs:** None.
+- **Next step:** Step 4c

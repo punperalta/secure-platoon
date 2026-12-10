@@ -117,6 +117,12 @@ class IDSConfig:
     silence_periods: int = 3
     rate_window_s: float = 1.0
     max_beacons_in_window: int = 15
+    trust_window_s: float = 2.0
+    suspect_alert_threshold: int = 2
+    suspect_severity_threshold: float = 2.0
+    untrusted_alert_threshold: int = 5
+    untrusted_severity_threshold: float = 5.0
+    recovery_clean_s: float = 3.0
 
 
 @dataclass(frozen=True)

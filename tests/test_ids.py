@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from src.beacon import Beacon
 from src.config import load_config
-from src.ids import BeaconObservation, RuleBasedIDS
+from src.ids import Alert, BeaconObservation, RuleBasedIDS, TrustManager, TrustState
 from src.security import RejectReason
 
 
@@ -122,3 +122,47 @@ def test_normal_data_emits_no_alerts() -> None:
         )
         all_alerts.extend(alerts)
     assert all_alerts == []
+
+
+def test_trust_state_transitions_and_recovery() -> None:
+    """Synthetic alerts drive TRUSTED -> SUSPECT -> UNTRUSTED and recover cleanly."""
+    cfg = load_config("config.yaml")
+    tm = TrustManager(cfg.ids, vehicle_ids=(0, 1))
+    assert tm.states[0] is TrustState.TRUSTED
+    assert tm.is_fallback_required(1) is False
+
+    # 1 alert below suspect threshold (2) keeps TRUSTED
+    assert tm.update(1.0, [Alert(1.0, 0, "replay", 1.0)]) == []
+    assert tm.states[0] is TrustState.TRUSTED
+
+    # 2nd alert inside trust_window_s escalates TRUSTED -> SUSPECT
+    tr1 = tm.update(1.1, [Alert(1.1, 0, "replay", 1.0)])
+    assert len(tr1) == 1
+    assert tr1[0].from_state is TrustState.TRUSTED
+    assert tr1[0].to_state is TrustState.SUSPECT
+    assert tm.is_fallback_required(1) is True
+
+    # More alerts escalate SUSPECT -> UNTRUSTED
+    tr2 = tm.update(
+        1.3,
+        [
+            Alert(1.2, 0, "crypto_reject", 1.0),
+            Alert(1.25, 0, "crypto_reject", 1.0),
+            Alert(1.3, 0, "crypto_reject", 1.0),
+        ],
+    )
+    assert len(tr2) == 1
+    assert tr2[0].from_state is TrustState.SUSPECT
+    assert tr2[0].to_state is TrustState.UNTRUSTED
+    assert tm.is_fallback_required(1) is True
+
+    # Before recovery_clean_s (3.0 s) elapses after last alert (1.3 s), stay UNTRUSTED
+    assert tm.update(3.5, []) == []
+    assert tm.states[0] is TrustState.UNTRUSTED
+
+    # At t = 1.3 + 3.0 = 4.3 s with no new alerts, recover back to TRUSTED
+    tr_rec = tm.update(4.3, [])
+    assert len(tr_rec) == 1
+    assert tr_rec[0].from_state is TrustState.UNTRUSTED
+    assert tr_rec[0].to_state is TrustState.TRUSTED
+    assert tm.is_fallback_required(1) is False
