@@ -11,7 +11,7 @@
 - [x] Step 4b
 - [x] Step 4c
 - [x] Step 5
-- [ ] Step 6
+- [x] Step 6
 - [ ] Step 7
 
 ## Known bugs
@@ -127,3 +127,14 @@ None.
   - `.\venv\Scripts\streamlit.exe run dashboard/app.py`
 - **Known bugs:** None. Note on `src/` export gaps (left untouched as requested): (a) `src/simulate.py` does not export raw `Alert` rows (`results/alerts_log.csv`), so Panel 2 falls back to `trust_log.csv` transitions and `security_log.csv` rejections; (b) `src/simulate.py` does not export crypto sign/verify or seq-vs-batch timings, so Panel 5 measures them live via `src.security`.
 - **Next step:** Step 6
+
+### Step 6 — Batch experiments, scaling, 6G vs. DSRC, and publication figures
+- **Status:** DONE
+- **What was built:** Implemented `experiments/run_all.py` (`--seeds N`, `--quick`, `--results-dir`, `--workers`) running: (1) paired 4-config (`none`, `crypto`, `crypto_ids`, `full`) x N-seed matrix with identical Sobol attack schedules per seed, multiprocessing, and resumable skipping of completed `(config, seed)` rows in `results/summary.csv`; (2) sequential vs. parallel batch verification scaling for sizes `[5, 10, 20, 30, 50]` -> `results/verify_scaling.csv`; (3) 6G vs. DSRC comparison (`full` mode) -> `results/network_profiles.csv`; (4) forward-privacy demo table -> `results/forward_privacy.csv`. Implemented `experiments/plots.py` generating 6 publication-ready 300-dpi PNG + PDF figures in `results/figures/` (`collisions_and_min_gap`, `spacing_error_rms_boxplot`, `detection_latency_by_attack`, `verify_time_scaling`, `beacon_overhead`, `network_6g_vs_dsrc`), printing a Markdown summary table and paired Wilcoxon signed-rank p-values (`none` vs. `full`). Ran only `--quick` (3 seeds) + `plots.py` as requested.
+- **Files touched:** `experiments/run_all.py`, `experiments/plots.py`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\python.exe experiments/run_all.py --quick`
+  - `.\venv\Scripts\python.exe experiments/run_all.py --seeds 20`
+  - `.\venv\Scripts\python.exe experiments/plots.py`
+- **Known bugs:** None. With `--quick` (3 seeds), paired Wilcoxon tests (`none` vs. `full`) are not statistically significant (`p = 1.0000` for collisions, `p = 0.5000` for min gap, `p = 0.7500` for spacing RMS); run `--seeds 20` for full sample size.
+- **Next step:** Step 7
