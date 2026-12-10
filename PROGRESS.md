@@ -5,7 +5,7 @@
 - [x] Step 2
 - [x] Step 3a
 - [x] Step 3b
-- [ ] Step 3c
+- [x] Step 3c
 - [ ] Step 3d
 - [ ] Step 4a
 - [ ] Step 4b
@@ -68,3 +68,13 @@ None.
   - `.\venv\Scripts\pytest.exe -v`
 - **Known bugs:** None.
 - **Next step:** Step 3c
+
+### Step 3c — Acceptance pipeline, sequential vs. batch verification, and forward-privacy demo
+- **Status:** DONE
+- **What was built:** Added `SecurityReceiverState`, `ProcessResult`, `BatchVerifyResult`, `process_beacon()` (ordered epoch/AEAD decrypt -> sender binding -> `delta_T` freshness -> strict-monotonic `seq` -> cert/Ed25519 signature verification with per-stage `perf_counter` timings), `verify_sequential()`, `verify_batch()` (honest parallel batch processing: decrypt/parse all payloads first, verify certs and Ed25519 signatures in a `ThreadPoolExecutor` worker pool because `cryptography` exposes no algebraic Ed25519 batch verification primitive, then apply stateful freshness/seq checks in order), and `forward_privacy_demo()` (epochs 1–10 simulation demonstrating epoch-10 key theft cannot decrypt epoch 1–9 traffic, including epoch 3, while decrypting epoch 10). Added 4 tests in `tests/test_security.py`.
+- **Files touched:** `src/security.py`, `tests/test_security.py`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\pytest.exe -v`
+  - `.\venv\Scripts\python.exe -c "from src.security import forward_privacy_demo; print(forward_privacy_demo().to_string(index=False))"`
+- **Known bugs:** None. Note: for small batch sizes, `verify_batch` may be slower than `verify_sequential` due to `ThreadPoolExecutor` pool creation overhead (no faked speedups).
+- **Next step:** Step 3d

@@ -8,10 +8,13 @@ to be added in subsequent steps).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import os
 import struct
+import time
 
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives import hashes
@@ -30,6 +33,7 @@ from cryptography.hazmat.primitives.serialization import (
     PublicFormat,
 )
 import numpy as np
+import pandas as pd
 
 from src.beacon import Beacon
 from src.config import SecurityConfig
@@ -467,3 +471,238 @@ def open(sealed: SealedBeacon, key_manager: LeaderKeyManager) -> OpenResult:
     except (InvalidTag, ValueError, struct.error):
         return OpenResult(False, None, None, None, RejectReason.DECRYPT_FAIL)
     return OpenResult(True, beacon, s_bytes, cert_ref, None)
+
+
+@dataclass
+class SecurityReceiverState:
+    """Receiver-side verification state tracking CA, epoch key, and per-sender seq."""
+
+    ca: CertificateAuthority
+    key_manager: LeaderKeyManager
+    delta_T: float
+    last_seq: dict[int, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ProcessResult:
+    """Outcome of verifying a single sealed beacon."""
+
+    accepted: bool
+    reject_reason: RejectReason | None
+    beacon: Beacon | None
+    timings: dict[str, float]
+
+
+@dataclass(frozen=True)
+class BatchVerifyResult:
+    """Aggregated outcomes and wall-clock timings for sequential or batch verification."""
+
+    results: list[ProcessResult]
+    batch_time_s: float
+    mean_per_msg_s: float
+    mode: str
+
+
+def _resolve_cert(cert_ref: VehicleCertificate | bytes | None) -> VehicleCertificate | None:
+    """Return ``VehicleCertificate`` if present in ``cert_ref``."""
+    return cert_ref if isinstance(cert_ref, VehicleCertificate) else None
+
+
+def _check_freshness_and_seq(
+    beacon: Beacon,
+    sealed_sender_id: int,
+    now: float,
+    state: SecurityReceiverState,
+) -> RejectReason | None:
+    """Run cheap sender-binding, freshness window, and monotonic seq checks."""
+    if beacon.sender_id != sealed_sender_id:
+        return RejectReason.BAD_SIG
+    age = now - beacon.timestamp
+    if age < 0.0 or age > state.delta_T:
+        return RejectReason.STALE
+    prev_seq = state.last_seq.get(beacon.sender_id)
+    if prev_seq is not None and beacon.seq <= prev_seq:
+        return RejectReason.REPLAY_SEQ
+    return None
+
+
+def process_beacon(
+    sealed: SealedBeacon,
+    now: float,
+    state: SecurityReceiverState,
+) -> ProcessResult:
+    """Decrypt, parse, check freshness/seq, and verify cert + Ed25519 signature."""
+    t0 = time.perf_counter()
+    opened = open(sealed, state.key_manager)
+    t_dec = time.perf_counter()
+    if not opened.ok or opened.beacon is None or opened.signature is None:
+        return ProcessResult(
+            accepted=False,
+            reject_reason=opened.reason,
+            beacon=None,
+            timings={"decrypt_s": t_dec - t0, "verify_s": 0.0, "total_s": t_dec - t0},
+        )
+
+    cheap_err = _check_freshness_and_seq(opened.beacon, sealed.sender_id, now, state)
+    if cheap_err is not None:
+        t_end = time.perf_counter()
+        return ProcessResult(
+            accepted=False,
+            reject_reason=cheap_err,
+            beacon=None,
+            timings={"decrypt_s": t_dec - t0, "verify_s": 0.0, "total_s": t_end - t0},
+        )
+
+    cert = _resolve_cert(opened.cert_ref)
+    if cert is None:
+        t_end = time.perf_counter()
+        return ProcessResult(
+            accepted=False,
+            reject_reason=RejectReason.BAD_CERT,
+            beacon=None,
+            timings={"decrypt_s": t_dec - t0, "verify_s": t_end - t_dec, "total_s": t_end - t0},
+        )
+
+    sig_ok, sig_err = verify_beacon_sig_reason(
+        opened.beacon, opened.signature, cert, state.ca, now=now
+    )
+    t_end = time.perf_counter()
+    timings = {"decrypt_s": t_dec - t0, "verify_s": t_end - t_dec, "total_s": t_end - t0}
+    if not sig_ok:
+        return ProcessResult(False, sig_err, None, timings)
+
+    state.last_seq[opened.beacon.sender_id] = opened.beacon.seq
+    return ProcessResult(True, None, opened.beacon, timings)
+
+
+def _expand_times(now: float | Sequence[float], count: int) -> list[float]:
+    """Normalize a scalar or sequence of timestamps to length ``count``."""
+    if isinstance(now, (int, float)):
+        return [float(now)] * count
+    if len(now) != count:
+        raise ValueError("Length of timestamps must match length of sealed beacons.")
+    return [float(t) for t in now]
+
+
+def verify_sequential(
+    sealed_beacons: Sequence[SealedBeacon],
+    now: float | Sequence[float],
+    state: SecurityReceiverState,
+) -> BatchVerifyResult:
+    """Verify sealed beacons one by one in sequence."""
+    times = _expand_times(now, len(sealed_beacons))
+    t0 = time.perf_counter()
+    results = [process_beacon(sb, t_i, state) for sb, t_i in zip(sealed_beacons, times)]
+    total = time.perf_counter() - t0
+    mean_s = total / len(results) if results else 0.0
+    return BatchVerifyResult(results=results, batch_time_s=total, mean_per_msg_s=mean_s, mode="sequential")
+
+
+def _verify_sig_task(
+    args: tuple[Beacon, bytes, VehicleCertificate | None, CertificateAuthority, float],
+) -> tuple[bool, RejectReason | None, float]:
+    """Worker-pool task running stateless cert and Ed25519 signature verification."""
+    beacon, sig, cert, ca, t_i = args
+    t0 = time.perf_counter()
+    if cert is None:
+        return False, RejectReason.BAD_CERT, time.perf_counter() - t0
+    ok, err = verify_beacon_sig_reason(beacon, sig, cert, ca, now=t_i)
+    return ok, err, time.perf_counter() - t0
+
+
+def verify_batch(
+    sealed_beacons: Sequence[SealedBeacon],
+    now: float | Sequence[float],
+    state: SecurityReceiverState,
+    max_workers: int | None = None,
+) -> BatchVerifyResult:
+    """Verify a batch of sealed beacons using honest parallel worker processing.
+
+    The ``cryptography`` library exposes no algebraic Ed25519 batch
+    verification primitive, so this function decrypts and parses all payloads
+    first, verifies certificates and Ed25519 signatures in a
+    ``ThreadPoolExecutor`` worker pool, and then applies stateful freshness and
+    strict-monotonic sequence checks in order. For small batch sizes, worker-pool
+    overhead may exceed sequential verification; timings are recorded honestly.
+    """
+    times = _expand_times(now, len(sealed_beacons))
+    t0 = time.perf_counter()
+    opened_items: list[tuple[OpenResult, float]] = []
+    for sb in sealed_beacons:
+        ts = time.perf_counter()
+        opened_items.append((open(sb, state.key_manager), time.perf_counter() - ts))
+
+    verify_indices: list[int] = []
+    tasks: list[tuple[Beacon, bytes, VehicleCertificate | None, CertificateAuthority, float]] = []
+    for idx, ((opened, _), t_i) in enumerate(zip(opened_items, times)):
+        if opened.ok and opened.beacon is not None and opened.signature is not None:
+            verify_indices.append(idx)
+            tasks.append((opened.beacon, opened.signature, _resolve_cert(opened.cert_ref), state.ca, t_i))
+
+    sig_outcomes: dict[int, tuple[bool, RejectReason | None, float]] = {}
+    if tasks:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            for idx, outcome in zip(verify_indices, pool.map(_verify_sig_task, tasks)):
+                sig_outcomes[idx] = outcome
+
+    results: list[ProcessResult] = []
+    for idx, (sb, (opened, dec_s), t_i) in enumerate(zip(sealed_beacons, opened_items, times)):
+        if not opened.ok or opened.beacon is None:
+            results.append(ProcessResult(False, opened.reason, None, {"decrypt_s": dec_s, "verify_s": 0.0, "total_s": dec_s}))
+            continue
+        cheap_err = _check_freshness_and_seq(opened.beacon, sb.sender_id, t_i, state)
+        if cheap_err is not None:
+            results.append(ProcessResult(False, cheap_err, None, {"decrypt_s": dec_s, "verify_s": 0.0, "total_s": dec_s}))
+            continue
+        sig_ok, sig_err, ver_s = sig_outcomes[idx]
+        if not sig_ok:
+            results.append(ProcessResult(False, sig_err, None, {"decrypt_s": dec_s, "verify_s": ver_s, "total_s": dec_s + ver_s}))
+            continue
+        state.last_seq[opened.beacon.sender_id] = opened.beacon.seq
+        results.append(ProcessResult(True, None, opened.beacon, {"decrypt_s": dec_s, "verify_s": ver_s, "total_s": dec_s + ver_s}))
+
+    total = time.perf_counter() - t0
+    mean_s = total / len(results) if results else 0.0
+    return BatchVerifyResult(results=results, batch_time_s=total, mean_per_msg_s=mean_s, mode="batch")
+
+
+def forward_privacy_demo(seed: int = 42) -> pd.DataFrame:
+    """Simulate epochs 1..10, steal the epoch-10 key, and test decryption."""
+    rng = np.random.default_rng(seed)
+    ca = CertificateAuthority(cert_validity_s=300.0, rng=rng)
+    identity = VehicleIdentity.create(1, ca, valid_from=0.0, valid_to=300.0, rng=rng)
+    km = LeaderKeyManager(rng=rng, initial_epoch=1)
+
+    logged: dict[int, SealedBeacon] = {}
+    for epoch in range(1, 11):
+        beacon = Beacon(
+            sender_id=1,
+            seq=epoch,
+            timestamp=float(epoch),
+            position=20.0 * epoch,
+            speed=20.0,
+            accel=0.0,
+        )
+        sig = sign_beacon(beacon, identity)
+        sealed = seal(beacon, sig, identity.cert, km.public_key_bytes, epoch, rng=rng)
+        logged[epoch] = sealed
+        km.processed_ciphertexts.append(sealed.ciphertext)
+        if epoch < 10:
+            km.advance_epoch()
+
+    # Stolen key manager at epoch 10 holds only epoch 10's private key.
+    rows: list[dict[str, object]] = []
+    for epoch in range(1, 11):
+        res_direct = open(logged[epoch], km)
+        res_relabelled = open(replace(logged[epoch], epoch_id=km.current_epoch), km)
+        rows.append(
+            {
+                "epoch": epoch,
+                "stolen_key_epoch": km.current_epoch,
+                "decrypted": res_direct.ok,
+                "reject_reason": res_direct.reason.value if res_direct.reason else "NONE",
+                "relabelled_attempt_ok": res_relabelled.ok,
+                "recovered_seq": res_direct.beacon.seq if res_direct.beacon else None,
+            }
+        )
+    return pd.DataFrame(rows)

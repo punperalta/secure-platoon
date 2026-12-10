@@ -11,12 +11,17 @@ from src.security import (
     CertificateAuthority,
     LeaderKeyManager,
     RejectReason,
+    SecurityReceiverState,
     VehicleIdentity,
+    forward_privacy_demo,
     open as open_sealed_beacon,
+    process_beacon,
     seal,
     sign_beacon,
+    verify_batch,
     verify_beacon_sig,
     verify_beacon_sig_reason,
+    verify_sequential,
 )
 
 
@@ -219,3 +224,112 @@ def test_nonces_unique_across_10000_seals() -> None:
     }
     assert len(nonces) == 10_000
     assert all(len(n) == 12 for n in nonces)
+
+
+def test_replayed_beacon_rejected_seq() -> None:
+    """Replayed or non-increasing sequence numbers are rejected with REPLAY_SEQ."""
+    rng = np.random.default_rng(808)
+    ca = CertificateAuthority(cert_validity_s=100.0, rng=rng)
+    identity = VehicleIdentity.create(1, ca, valid_from=0.0, valid_to=100.0, rng=rng)
+    km = LeaderKeyManager(rng=rng, initial_epoch=0)
+    state = SecurityReceiverState(ca=ca, key_manager=km, delta_T=0.15)
+
+    b1 = Beacon(sender_id=1, seq=5, timestamp=10.0, position=100.0, speed=20.0, accel=0.0)
+    s1 = seal(b1, sign_beacon(b1, identity), identity.cert, km.public_key_bytes, 0, rng=rng)
+    assert process_beacon(s1, now=10.05, state=state).accepted is True
+
+    replay_same = process_beacon(s1, now=10.08, state=state)
+    assert replay_same.accepted is False
+    assert replay_same.reject_reason is RejectReason.REPLAY_SEQ
+
+    b_older_seq = Beacon(sender_id=1, seq=4, timestamp=10.10, position=102.0, speed=20.0, accel=0.0)
+    s_older = seal(
+        b_older_seq, sign_beacon(b_older_seq, identity), identity.cert, km.public_key_bytes, 0, rng=rng
+    )
+    replay_lower = process_beacon(s_older, now=10.12, state=state)
+    assert replay_lower.accepted is False
+    assert replay_lower.reject_reason is RejectReason.REPLAY_SEQ
+
+
+def test_stale_timestamp_rejected() -> None:
+    """Beacons outside [0, delta_T] freshness window are rejected with STALE."""
+    rng = np.random.default_rng(909)
+    ca = CertificateAuthority(cert_validity_s=100.0, rng=rng)
+    identity = VehicleIdentity.create(1, ca, valid_from=0.0, valid_to=100.0, rng=rng)
+    km = LeaderKeyManager(rng=rng, initial_epoch=0)
+    state = SecurityReceiverState(ca=ca, key_manager=km, delta_T=0.15)
+
+    beacon = Beacon(sender_id=1, seq=1, timestamp=10.0, position=100.0, speed=20.0, accel=0.0)
+    sealed = seal(beacon, sign_beacon(beacon, identity), identity.cert, km.public_key_bytes, 0, rng=rng)
+
+    stale_res = process_beacon(sealed, now=10.20, state=state)
+    assert stale_res.accepted is False
+    assert stale_res.reject_reason is RejectReason.STALE
+
+    future_res = process_beacon(sealed, now=9.95, state=state)
+    assert future_res.accepted is False
+    assert future_res.reject_reason is RejectReason.STALE
+
+
+def test_sequential_and_batch_identical() -> None:
+    """Sequential and parallel batch verification produce identical outcomes."""
+    rng = np.random.default_rng(1010)
+    ca = CertificateAuthority(cert_validity_s=100.0, rng=rng)
+    id1 = VehicleIdentity.create(1, ca, valid_from=0.0, valid_to=100.0, rng=rng)
+    id2 = VehicleIdentity.create(2, ca, valid_from=0.0, valid_to=100.0, rng=rng)
+    km = LeaderKeyManager(rng=rng, initial_epoch=0)
+
+    b1 = Beacon(sender_id=1, seq=1, timestamp=20.0, position=200.0, speed=20.0, accel=0.1)
+    b2 = Beacon(sender_id=2, seq=1, timestamp=20.0, position=170.0, speed=20.0, accel=0.0)
+    b1_stale = Beacon(sender_id=1, seq=2, timestamp=19.0, position=180.0, speed=20.0, accel=0.0)
+    b1_next = Beacon(sender_id=1, seq=3, timestamp=20.02, position=200.4, speed=20.0, accel=0.1)
+
+    s1 = seal(b1, sign_beacon(b1, id1), id1.cert, km.public_key_bytes, 0, rng=rng)
+    s1_replay = s1
+    s2 = seal(b2, sign_beacon(b2, id2), id2.cert, km.public_key_bytes, 0, rng=rng)
+    s_stale = seal(b1_stale, sign_beacon(b1_stale, id1), id1.cert, km.public_key_bytes, 0, rng=rng)
+    s_bad_ct = replace(s2, ciphertext=bytes([s2.ciphertext[0] ^ 0xFF]) + s2.ciphertext[1:])
+    s_bad_epoch = seal(b1_next, sign_beacon(b1_next, id1), id1.cert, km.public_key_bytes, 5, rng=rng)
+    s1_next = seal(b1_next, sign_beacon(b1_next, id1), id1.cert, km.public_key_bytes, 0, rng=rng)
+
+    batch = [s1, s1_replay, s2, s_stale, s_bad_ct, s_bad_epoch, s1_next]
+    now = 20.05
+
+    seq_state = SecurityReceiverState(ca=ca, key_manager=km, delta_T=0.15)
+    batch_state = SecurityReceiverState(ca=ca, key_manager=km, delta_T=0.15)
+
+    seq_out = verify_sequential(batch, now, seq_state)
+    par_out = verify_batch(batch, now, batch_state, max_workers=2)
+
+    assert [(r.accepted, r.reject_reason, r.beacon) for r in seq_out.results] == [
+        (r.accepted, r.reject_reason, r.beacon) for r in par_out.results
+    ]
+    assert [r.reject_reason for r in seq_out.results] == [
+        None,
+        RejectReason.REPLAY_SEQ,
+        None,
+        RejectReason.STALE,
+        RejectReason.DECRYPT_FAIL,
+        RejectReason.UNKNOWN_EPOCH,
+        None,
+    ]
+    assert seq_out.batch_time_s >= 0.0 and par_out.batch_time_s >= 0.0
+    assert seq_state.last_seq == batch_state.last_seq == {1: 3, 2: 1}
+
+
+def test_forward_privacy_demo() -> None:
+    """Stolen epoch-10 key decrypts epoch 10 but fails on earlier epochs (e.g., epoch 3)."""
+    df = forward_privacy_demo(seed=42)
+
+    assert len(df) == 10
+    epoch3 = df.loc[df["epoch"] == 3].iloc[0]
+    epoch10 = df.loc[df["epoch"] == 10].iloc[0]
+
+    assert bool(epoch3["decrypted"]) is False
+    assert bool(epoch3["relabelled_attempt_ok"]) is False
+    assert epoch3["reject_reason"] == RejectReason.UNKNOWN_EPOCH.value
+    assert (df.loc[df["epoch"] < 10, "decrypted"] == False).all()  # noqa: E712
+
+    assert bool(epoch10["decrypted"]) is True
+    assert epoch10["reject_reason"] == "NONE"
+    assert int(epoch10["recovered_seq"]) == 10
