@@ -1,0 +1,73 @@
+# Secure Platoon Simulation Configuration
+# Single source of truth for simulation, vehicle dynamics, V2X network,
+# security, attack scenarios, IDS thresholds, and runtime modes.
+
+simulation:
+  seed: 42                # Single global RNG seed used everywhere (numpy.random.Generator)
+  n_followers: 5          # Number of following vehicles behind the leader (total = n_followers + 1)
+  dt: 0.01                # Simulation integration timestep (seconds)
+  beacon_period: 0.1      # V2X CAM/BSM beacon broadcast interval (seconds)
+  sim_duration: 80.0      # Total simulation duration (seconds)
+
+platoon:
+  desired_gap: 10.0       # Standstill / minimum desired inter-vehicle gap (meters)
+  time_headway: 0.8       # Constant time headway h (seconds) for CACC spacing policy
+  vehicle_length: 4.5     # Nominal vehicle length (meters)
+  initial_speed: 20.0     # Initial cruising speed (m/s)
+  max_accel: 3.0          # Maximum acceleration limit (m/s^2)
+  min_accel: -5.0         # Maximum deceleration / braking limit (m/s^2)
+  cacc_gains:
+    kp: 0.45              # Spacing error gain
+    kd: 0.80              # Relative velocity / damping gain
+    ka: 0.60              # Feedforward acceleration gain
+  fallback_acc_gains:
+    kp: 0.30              # Radar-only ACC spacing error gain
+    kd: 0.60              # Radar-only ACC relative velocity gain
+
+network:
+  active_profile: "6g"    # Active V2X profile: "6g" or "dsrc"
+  profiles:
+    6g:
+      latency_min_ms: 1.0
+      latency_max_ms: 5.0
+      packet_loss_prob: 0.001   # 0.1% packet loss
+    dsrc:
+      latency_min_ms: 10.0
+      latency_max_ms: 50.0
+      packet_loss_prob: 0.05    # 5.0% packet loss
+
+security:
+  delta_T: 0.15           # Beacon freshness window (seconds)
+  epoch_length: 100       # Key ratchet epoch length (beacons or steps per epoch)
+  cert_validity_s: 300.0  # Pseudonym / vehicle certificate validity window (seconds)
+
+attacks:
+  enabled: false
+  attack_type: "none"     # e.g., "none", "spoofing", "replay", "dos", "falsification", "mitm"
+  target_vehicle_id: 1    # Target vehicle or sender ID
+  attacker_id: 99         # Rogue sender ID for injection/spoofing attacks
+  start_time: 20.0        # Attack start time (seconds)
+  end_time: 50.0          # Attack end time (seconds)
+  bias_accel: 2.5         # Injected acceleration bias (m/s^2) for falsification
+  bias_position: 0.0      # Injected position offset (m)
+  replay_delay_s: 2.0     # Delay for replayed beacons (seconds)
+  dos_rate_hz: 200.0      # Flooding rate for DoS attacks (beacons/s)
+
+ids:
+  max_accel_jump: 4.0     # Max plausible acceleration change between consecutive beacons (m/s^2)
+  max_speed_diff: 5.0     # Max plausible speed discrepancy vs kinematics (m/s)
+  max_pos_error: 3.0      # Max plausible position discrepancy vs kinematic prediction (m)
+  min_beacon_interval: 0.02  # Minimum expected inter-beacon arrival interval (seconds)
+  max_seq_gap: 5          # Max allowed sequence number jump before flagging anomaly
+  anomaly_window: 5       # Sliding window size for consecutive/rate-based alerts
+  fallback_trigger_count: 3  # Alerts required to trigger fallback to local radar ACC
+
+modes:
+  security_on: true       # Enable PKI certs, signatures, encryption, freshness, and key ratchet
+  ids_on: true            # Enable rule-based Intrusion Detection System
+  fallback_on: true       # Allow CACC -> local ACC fallback on IDS alert or stale V2X link
+
+output:
+  results_dir: "results"
+  save_csv: true
+  save_plots: true
