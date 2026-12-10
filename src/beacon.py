@@ -16,6 +16,9 @@ Fixed schema fields (do not rename):
 from __future__ import annotations
 
 from dataclasses import dataclass
+import struct
+
+_BEACON_STRUCT = struct.Struct("!IIdddd")
 
 
 @dataclass(frozen=True)
@@ -31,9 +34,24 @@ class Beacon:
 
     def to_bytes(self) -> bytes:
         """Serialize the beacon fields into a canonical byte representation."""
-        raise NotImplementedError("Beacon serialization is not yet implemented.")
+        return _BEACON_STRUCT.pack(
+            self.sender_id,
+            self.seq,
+            self.timestamp,
+            self.position,
+            self.speed,
+            self.accel,
+        )
 
     @classmethod
     def from_bytes(cls, data: bytes) -> Beacon:
         """Deserialize a canonical byte payload into a :class:`Beacon`."""
-        raise NotImplementedError("Beacon deserialization is not yet implemented.")
+        sender_id, seq, timestamp, position, speed, accel = _BEACON_STRUCT.unpack(data)
+        return cls(
+            sender_id=sender_id,
+            seq=seq,
+            timestamp=timestamp,
+            position=position,
+            speed=speed,
+            accel=accel,
+        )

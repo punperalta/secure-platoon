@@ -16,6 +16,11 @@ platoon:
   initial_speed: 20.0     # Initial cruising speed (m/s)
   max_accel: 3.0          # Maximum acceleration limit (m/s^2)
   min_accel: -5.0         # Maximum deceleration / braking limit (m/s^2)
+  tau: 0.25               # First-order actuator lag time constant (seconds)
+  leader_profile:         # Piecewise [start_time_s, target_speed_mps]
+    - [0.0, 22.0]         # Accelerate to 22 m/s and cruise
+    - [25.0, 10.0]        # Brake to ~10 m/s and cruise
+    - [55.0, 0.0]         # Brake to stop
   cacc_gains:
     kp: 0.45              # Spacing error gain
     kd: 0.80              # Relative velocity / damping gain

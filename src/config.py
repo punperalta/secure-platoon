@@ -10,6 +10,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
+
+import yaml
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,8 @@ class PlatoonConfig:
     initial_speed: float
     max_accel: float
     min_accel: float
+    tau: float
+    leader_profile: tuple[tuple[float, float], ...]
     cacc_gains: ControllerGains
     fallback_acc_gains: ControllerGains
 
@@ -135,4 +140,33 @@ class AppConfig:
 
 def load_config(path: str | Path = "config.yaml") -> AppConfig:
     """Load and validate ``config.yaml`` into an :class:`AppConfig` instance."""
-    raise NotImplementedError("Configuration loading is not yet implemented.")
+    raw: dict[str, Any] = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    pl = raw["platoon"]
+    profiles = {
+        name: NetworkProfileConfig(**vals)
+        for name, vals in raw["network"]["profiles"].items()
+    }
+    return AppConfig(
+        simulation=SimulationConfig(**raw["simulation"]),
+        platoon=PlatoonConfig(
+            desired_gap=pl["desired_gap"],
+            time_headway=pl["time_headway"],
+            vehicle_length=pl["vehicle_length"],
+            initial_speed=pl["initial_speed"],
+            max_accel=pl["max_accel"],
+            min_accel=pl["min_accel"],
+            tau=pl["tau"],
+            leader_profile=tuple((float(t), float(v)) for t, v in pl["leader_profile"]),
+            cacc_gains=ControllerGains(**pl["cacc_gains"]),
+            fallback_acc_gains=ControllerGains(**pl["fallback_acc_gains"]),
+        ),
+        network=NetworkConfig(
+            active_profile=raw["network"]["active_profile"],
+            profiles=profiles,
+        ),
+        security=SecurityConfig(**raw["security"]),
+        attacks=AttackConfig(**raw["attacks"]),
+        ids=IDSConfig(**raw["ids"]),
+        modes=ModesConfig(**raw["modes"]),
+        output=OutputConfig(**raw["output"]),
+    )
