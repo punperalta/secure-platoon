@@ -87,8 +87,14 @@ class AttackConfig:
     attacker_id: int
     start_time: float
     end_time: float
+    num_events: int
+    min_duration_s: float
+    max_duration_s: float
+    attack_types: tuple[str, ...]
     bias_accel: float
+    bias_speed: float
     bias_position: float
+    scale_accel: float
     replay_delay_s: float
     dos_rate_hz: float
 
@@ -146,6 +152,7 @@ def load_config(path: str | Path = "config.yaml") -> AppConfig:
         name: NetworkProfileConfig(**vals)
         for name, vals in raw["network"]["profiles"].items()
     }
+    atk = raw["attacks"]
     return AppConfig(
         simulation=SimulationConfig(**raw["simulation"]),
         platoon=PlatoonConfig(
@@ -165,7 +172,24 @@ def load_config(path: str | Path = "config.yaml") -> AppConfig:
             profiles=profiles,
         ),
         security=SecurityConfig(**raw["security"]),
-        attacks=AttackConfig(**raw["attacks"]),
+        attacks=AttackConfig(
+            enabled=bool(atk["enabled"]),
+            attack_type=str(atk["attack_type"]),
+            target_vehicle_id=int(atk["target_vehicle_id"]),
+            attacker_id=int(atk["attacker_id"]),
+            start_time=float(atk["start_time"]),
+            end_time=float(atk["end_time"]),
+            num_events=int(atk["num_events"]),
+            min_duration_s=float(atk["min_duration_s"]),
+            max_duration_s=float(atk["max_duration_s"]),
+            attack_types=tuple(str(t) for t in atk["attack_types"]),
+            bias_accel=float(atk["bias_accel"]),
+            bias_speed=float(atk["bias_speed"]),
+            bias_position=float(atk["bias_position"]),
+            scale_accel=float(atk["scale_accel"]),
+            replay_delay_s=float(atk["replay_delay_s"]),
+            dos_rate_hz=float(atk["dos_rate_hz"]),
+        ),
         ids=IDSConfig(**raw["ids"]),
         modes=ModesConfig(**raw["modes"]),
         output=OutputConfig(**raw["output"]),

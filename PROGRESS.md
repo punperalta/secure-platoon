@@ -2,7 +2,7 @@
 
 ## Step Checklist
 - [x] Step 1
-- [ ] Step 2
+- [x] Step 2
 - [ ] Step 3a
 - [ ] Step 3b
 - [ ] Step 3c
@@ -38,3 +38,13 @@ None.
   - `.\venv\Scripts\pytest.exe`
 - **Known bugs:** None (`tests/test_security.py` still has 4 skipped stubs from Step 0).
 - **Next step:** Step 2
+
+### Step 2 — Attack module (Sobol scheduler, DoS, deception, replay)
+- **Status:** DONE
+- **What was built:** Added Sobol attack configuration fields (`num_events`, `min_duration_s`, `max_duration_s`, `attack_types`, `bias_speed`, `scale_accel`) in `config.yaml` and `src/config.py`; implemented `AttackScheduler` using `scipy.stats.qmc.Sobol(d=4, scramble=True, seed=rng)` with DoS (drop), deception (field offset/scale tampering with key-free invalidation hook for future secured mode), replay (legitimate packet capture and delayed re-injection), and ground-truth `attack_log.csv` export in `src/attacks.py`; wired `--attacks on/off`, `--seed`, `AttackScheduler`, and `attack_log.csv` into `src/simulate.py`; added `tests/test_attacks.py` and ran a 5-seed clean vs. attacked acceptance comparison (`results/clean_vs_attacked.png`).
+- **Files touched:** `config.yaml`, `src/config.py`, `src/attacks.py`, `src/simulate.py`, `tests/test_attacks.py`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\python.exe -m src.simulate --attacks on --seed 42`
+  - `.\venv\Scripts\pytest.exe`
+- **Known bugs:** None (`tests/test_security.py` still has 4 skipped stubs from Step 0). With current `config.yaml` attack parameters (`bias_accel: 2.5`, `num_events: 10`, `max_duration_s: 6.0`), attacks double spacing-error RMS and shrink min gap to ~6.77 m but cause 0 collisions.
+- **Next step:** Step 3a
