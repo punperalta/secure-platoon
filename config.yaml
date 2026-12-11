@@ -8,6 +8,8 @@ simulation:
   dt: 0.01                # Simulation integration timestep (seconds)
   beacon_period: 0.1      # V2X CAM/BSM beacon broadcast interval (seconds)
   sim_duration: 80.0      # Total simulation duration (seconds)
+  stability_error_threshold: 0.5   # Max |spacing_error| (m) considered stabilized after an attack
+  stability_hold_s: 1.0            # Continuous hold period (s) required to declare stability recovery
 
 platoon:
   desired_gap: 10.0       # Standstill / minimum desired inter-vehicle gap (meters)

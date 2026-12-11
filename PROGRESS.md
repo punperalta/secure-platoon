@@ -13,6 +13,7 @@
 - [x] Step 5
 - [x] Step 6
 - [x] Step 7
+- [x] Step 8
 
 ## Known bugs
 None.
@@ -148,3 +149,14 @@ None.
   - `make test` (when `make` and activated `venv` are on `PATH`)
 - **Known bugs:** None.
 - **Next step:** Complete (run `python experiments/run_all.py --seeds 20 && python experiments/plots.py` to populate full 20-seed paper metrics).
+
+### Step 8 — Fix evaluation metrics, alerts_log.csv export, and dashboard fixes
+- **Status:** DONE
+- **What was built:** Added `stability_error_threshold` (`0.5`) and `stability_hold_s` (`1.0`) to `config.yaml` and `SimulationConfig` in `src/config.py`. Implemented `SafetyMetrics` (`worst_spacing_error`, `min_time_headway_s` for moving samples `speed > 2.0 m/s`, `attack_window_min_gap_m` over `[start, end + 5.0]`, and documented legacy `min_gap_confounded_m`), `StabilityRecoveryResult` (`compute_stability_recovery_details` checking disturbance and full continuous hold period, returning `0.0` with `"not disturbed"` when spacing error never exceeded threshold and eliminating sub-timestep `< dt` artifacts), `compute_clean_fpr_per_min`, `compute_fallback_duty_cycle` (overall and per-follower ACC %), and explicit per-attack-type "detected" definitions in `src/metrics.py` docstrings (crypto rejects for deception/replay; IDS `silence`/`rate_anomaly` for DoS). Added `results/alerts_log.csv` export (`time`, `vehicle_id`, `rule_name`, `severity`) and Step 8 summary metrics to `src/simulate.py` without altering `src/platoon.py`, `src/security.py`, or `src/ids.py` rule logic. Updated `dashboard/app.py` (relabelled trust heatmap rows as `Pred 0 (Leader)`..`Pred 4 (Follower 4)`, rounded two-row metric cards with explicit units and ACC duty cycle, and plotted real per-rule IDS alerts from `alerts_log.csv`), `experiments/run_all.py`, and `experiments/plots.py`. Added 4 hand-built unit/integration tests with known answers in `tests/test_metrics.py`.
+- **Files touched:** `config.yaml`, `src/config.py`, `src/metrics.py`, `src/simulate.py`, `dashboard/app.py`, `experiments/run_all.py`, `experiments/plots.py`, `tests/test_metrics.py`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\pytest.exe -v`
+  - `.\venv\Scripts\python.exe -m src.simulate --config full --attacks on --seed 42`
+  - `.\venv\Scripts\streamlit.exe run dashboard/app.py`
+- **Known bugs:** None. Note: existing `results/summary.csv` and `results/network_profiles.csv` on disk predate Step 8 and do not yet contain the new Step 8 columns until `experiments/run_all.py` is re-run on a fresh/updated CSV (after Step 9 & Step 10). Under `full` seed 42, attacks ending during the final braking-to-stop phase (`t >= 59 s`) leave a static standstill gap offset of `8.38 m` (`-1.62 m` spacing error) after speed hits `0`, so `stability_status` reports `"unrecovered"` for those trailing stop-phase windows.
+- **Next step:** Step 9 (Insider attack)

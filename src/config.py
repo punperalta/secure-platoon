@@ -24,6 +24,8 @@ class SimulationConfig:
     dt: float
     beacon_period: float
     sim_duration: float
+    stability_error_threshold: float = 0.5
+    stability_hold_s: float = 1.0
 
 
 @dataclass(frozen=True)

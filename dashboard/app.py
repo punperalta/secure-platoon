@@ -28,6 +28,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from src.beacon import Beacon  # noqa: E402
+from src.metrics import compute_safety_metrics, extract_attack_windows  # noqa: E402
 from src.security import (  # noqa: E402
     CertificateAuthority,
     LeaderKeyManager,
@@ -127,41 +128,116 @@ def _shade_attack_windows(ax: plt.Axes, attack_df: pd.DataFrame | None) -> None:
         )
 
 
+def _compute_fallback_pct_from_trust(
+    trust_df: pd.DataFrame | None,
+    telem_df: pd.DataFrame | None,
+) -> tuple[float, dict[int, float]]:
+    """Estimate overall and per-follower ACC fallback duty cycle (%) from ``trust_log.csv``."""
+    if telem_df is None or telem_df.empty:
+        return 0.0, {}
+    gap_cols = sorted(c for c in telem_df.columns if c.startswith("gap_"))
+    n_followers = len(gap_cols)
+    if n_followers == 0:
+        return 0.0, {}
+    t_start = float(telem_df["time"].iloc[0])
+    t_end = float(telem_df["time"].iloc[-1])
+    total_dur = max(1e-9, t_end - t_start)
+
+    per_foll: dict[int, float] = {fid: 0.0 for fid in range(1, n_followers + 1)}
+    if trust_df is None or trust_df.empty:
+        return 0.0, per_foll
+
+    sw = trust_df[trust_df["event_type"] == "controller_switch"]
+    if sw.empty:
+        return 0.0, per_foll
+
+    for fid in range(1, n_followers + 1):
+        sub = sw[sw["vehicle_id"] == fid].sort_values("time")
+        in_acc = False
+        acc_start = t_start
+        acc_time = 0.0
+        for row in sub.itertuples(index=False):
+            t_ev = float(row.time)
+            after = str(row.controller_after).lower()
+            if after == "acc" and not in_acc:
+                in_acc = True
+                acc_start = t_ev
+            elif after == "cacc" and in_acc:
+                acc_time += max(0.0, t_ev - acc_start)
+                in_acc = False
+        if in_acc:
+            acc_time += max(0.0, t_end - acc_start)
+        per_foll[fid] = 100.0 * acc_time / total_dur
+
+    overall = sum(per_foll.values()) / n_followers
+    return overall, per_foll
+
+
 def _render_metric_cards(
     telem_df: pd.DataFrame | None,
     det_df: pd.DataFrame | None,
+    attack_df: pd.DataFrame | None,
+    trust_df: pd.DataFrame | None,
 ) -> None:
-    """Panel 4: Render top-level safety and detection KPI metric cards."""
-    st.subheader("4. Platoon Safety & IDS Detection Metrics")
-    c1, c2, c3, c4, c5, c6 = st.columns(6)
+    """Panel 4: Render rounded safety, fallback, and detection KPI metric cards."""
+    st.subheader("4. Platoon Safety, Fallback & IDS Metrics")
+    r1 = st.columns(4)
+    r2 = st.columns(4)
 
     if telem_df is not None and not telem_df.empty:
-        gap_cols = [c for c in telem_df.columns if c.startswith("gap_")]
+        windows = extract_attack_windows(attack_df) if attack_df is not None else []
+        safety = compute_safety_metrics(telem_df, windows)
         err_cols = [c for c in telem_df.columns if c.startswith("spacing_error_")]
-        gaps = telem_df[gap_cols].to_numpy(dtype=float)
-        errs = telem_df[err_cols].to_numpy(dtype=float)
-        collisions = int(np.sum(gaps <= 0.0))
-        min_gap = float(np.min(gaps))
+        errs = telem_df[err_cols].to_numpy(dtype=float) if err_cols else np.array([[0.0]])
         rms_err = float(np.sqrt(np.mean(errs**2)))
+        fb_pct, per_foll_fb = _compute_fallback_pct_from_trust(trust_df, telem_df)
     else:
-        collisions, min_gap, rms_err = 0, float("nan"), float("nan")
+        safety = None
+        rms_err = float("nan")
+        fb_pct, per_foll_fb = float("nan"), {}
 
-    c1.metric("Collisions", f"{collisions}")
-    c2.metric("Min Gap", f"{min_gap:.3f} m" if np.isfinite(min_gap) else "N/A")
-    c3.metric("Spacing RMS", f"{rms_err:.4f} m" if np.isfinite(rms_err) else "N/A")
+    r1[0].metric("Collisions", f"{safety.collisions}" if safety else "0")
+    r1[1].metric(
+        "Worst Spacing Error",
+        f"{safety.worst_spacing_error:.2f} m" if safety and np.isfinite(safety.worst_spacing_error) else "N/A",
+    )
+    r1[2].metric(
+        "Min Time Headway",
+        f"{safety.min_time_headway_s:.2f} s" if safety and np.isfinite(safety.min_time_headway_s) else "N/A",
+    )
+    r1[3].metric(
+        "Attack Min Gap",
+        f"{safety.attack_window_min_gap_m:.2f} m" if safety and np.isfinite(safety.attack_window_min_gap_m) else "N/A",
+    )
 
+    r2[0].metric("Spacing RMS", f"{rms_err:.2f} m" if np.isfinite(rms_err) else "N/A")
+    r2[1].metric("ACC Duty Cycle", f"{fb_pct:.1f} %" if np.isfinite(fb_pct) else "N/A")
+
+    fp_summary = ""
     if det_df is not None and not det_df.empty and det_df["windows"].sum() > 0:
         tpr = float(det_df["detected"].sum() / det_df["windows"].sum())
         fpr = float(det_df["fpr"].mean())
+        fp_min = float(det_df["fp_per_min"].sum()) if "fp_per_min" in det_df.columns else float("nan")
         lat_vals = det_df["mean_latency_s"].dropna()
         lat = float(lat_vals.mean()) if not lat_vals.empty else float("nan")
-        c4.metric("TPR", f"{tpr:.1%}")
-        c5.metric("Mean FPR", f"{fpr:.4f}")
-        c6.metric("Mean Latency", f"{lat * 1000:.1f} ms" if np.isfinite(lat) else "N/A")
+        r2[2].metric("Detection TPR", f"{tpr:.1%}")
+        r2[3].metric("Mean Latency", f"{lat * 1000:.1f} ms" if np.isfinite(lat) else "N/A")
+        fp_min_str = f" | Outside-window FP rate: {fp_min:.2f} /min" if np.isfinite(fp_min) else ""
+        fp_summary = f"Mean FPR: {fpr:.4f}{fp_min_str}"
     else:
-        c4.metric("TPR", "N/A")
-        c5.metric("Mean FPR", "N/A")
-        c6.metric("Mean Latency", "N/A")
+        r2[2].metric("Detection TPR", "N/A")
+        r2[3].metric("Mean Latency", "N/A")
+
+    notes: list[str] = []
+    if safety and np.isfinite(safety.min_gap_confounded_m):
+        notes.append(f"Legacy overall min_gap={safety.min_gap_confounded_m:.2f} m (confounded by final stop)")
+    if per_foll_fb:
+        foll_str = ", ".join(f"F{fid}: {pct:.1f}%" for fid, pct in sorted(per_foll_fb.items()))
+        notes.append(f"Per-follower ACC duty: {foll_str}")
+    if fp_summary:
+        notes.append(fp_summary)
+    if notes:
+        st.caption(" | ".join(notes))
 
 
 def _render_speed_and_gap(
@@ -241,8 +317,24 @@ def _render_attack_vs_alert_timeline(
 
     if alerts_csv is not None and not alerts_csv.empty:
         has_data = True
-        ax.scatter(alerts_csv["time"], np.zeros(len(alerts_csv)), color="#1f77b4", marker="|", s=140, label="IDS Alerts")
-    else:
+        rule_colors = {
+            "crypto_reject": "#d62728",
+            "replay": "#9467bd",
+            "physical_plausibility": "#ff7f0e",
+            "cross_check": "#8c564b",
+            "silence": "#1f77b4",
+            "rate_anomaly": "#17becf",
+        }
+        for rule_name, grp in alerts_csv.groupby("rule_name"):
+            ax.scatter(
+                grp["time"],
+                np.zeros(len(grp)),
+                color=rule_colors.get(str(rule_name), "#1f77b4"),
+                marker="|",
+                s=140,
+                label=f"IDS: {rule_name}",
+            )
+    elif alerts_csv is None:
         if trust_df is not None and not trust_df.empty:
             tc = trust_df[trust_df["event_type"] == "trust_change"]
             if not tc.empty:
@@ -260,7 +352,7 @@ def _render_attack_vs_alert_timeline(
         return
 
     ax.set_yticks([0, 1])
-    ax.set_yticklabels(["Alerts / Rejects", "Ground-Truth Attacks"])
+    ax.set_yticklabels(["IDS Alerts", "Ground-Truth Attacks"])
     ax.set_ylim(-0.5, 1.5)
     ax.set_xlabel("Time (s)")
     ax.grid(True, axis="x", alpha=0.3)
@@ -268,10 +360,11 @@ def _render_attack_vs_alert_timeline(
     fig.tight_layout()
     st.pyplot(fig)
     plt.close(fig)
-    if alerts_csv is None:
+    if alerts_csv is not None and alerts_csv.empty:
+        st.caption("Zero IDS alerts logged in `results/alerts_log.csv`.")
+    elif alerts_csv is None:
         st.caption(
-            "Note: `src/simulate.py` does not export raw IDS alerts (`alerts_log.csv`); "
-            "alert row shows trust transitions from `trust_log.csv` and rejects from `security_log.csv`."
+            "Fallback view (`results/alerts_log.csv` missing): showing trust transitions and crypto rejects."
         )
 
 
@@ -279,8 +372,8 @@ def _render_trust_heatmap(
     trust_df: pd.DataFrame | None,
     telem_df: pd.DataFrame | None,
 ) -> None:
-    """Panel 3: Plot per-vehicle trust state (TRUSTED/SUSPECT/UNTRUSTED) over time."""
-    st.subheader("3. Per-Vehicle Trust Status Over Time")
+    """Panel 3: Plot per-predecessor trust state (TRUSTED/SUSPECT/UNTRUSTED) over time."""
+    st.subheader("3. Predecessor Trust Status Over Time")
     if trust_df is None or telem_df is None or telem_df.empty:
         st.info("Run a simulation with `ids` enabled to inspect trust trajectories.")
         return
@@ -316,7 +409,8 @@ def _render_trust_heatmap(
         interpolation="nearest",
     )
     ax.set_yticks(range(n_vehicles))
-    ax.set_yticklabels([f"Vehicle {i}" for i in range(n_vehicles)])
+    ax.set_yticklabels(["Pred 0 (Leader)" if i == 0 else f"Pred {i} (Follower {i})" for i in range(n_vehicles)])
+    ax.set_ylabel("Monitored Predecessor")
     ax.set_xlabel("Time (s)")
     cbar = fig.colorbar(im, ax=ax, ticks=[0, 1, 2])
     cbar.ax.set_yticklabels(["TRUSTED", "SUSPECT", "UNTRUSTED"])
@@ -431,7 +525,7 @@ def render_dashboard() -> None:
     trust_df = _load_csv(RESULTS_DIR / "trust_log.csv")
     det_df = _load_csv(RESULTS_DIR / "detection_table.csv")
 
-    _render_metric_cards(telem_df, det_df)
+    _render_metric_cards(telem_df, det_df, attack_df, trust_df)
     st.divider()
     _render_speed_and_gap(telem_df, attack_df, csv_name)
     _render_attack_vs_alert_timeline(attack_df, trust_df, sec_df)

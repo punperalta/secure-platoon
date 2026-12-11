@@ -19,8 +19,11 @@ from src.ids import Alert, BeaconObservation, RuleBasedIDS, TrustManager
 from src.metrics import (
     AttackWindow,
     SimulationSummary,
+    compute_clean_fpr_per_min,
     compute_detection_table,
-    compute_stability_recovery,
+    compute_fallback_duty_cycle,
+    compute_safety_metrics,
+    compute_stability_recovery_details,
     extract_attack_windows,
 )
 from src.network import Packet, V2XChannel
@@ -54,11 +57,14 @@ class SimulationResult:
     attack_log_path: str | None = None
     security_log_path: str | None = None
     trust_log_path: str | None = None
+    alerts_log_path: str | None = None
     detection_table_path: str | None = None
     reject_counts: dict[str, int] = field(default_factory=dict)
     controller_switches: int = 0
     alerts: tuple[Alert, ...] = ()
     stability_recovery_s: float | None = None
+    stability_status: str = "no attacks"
+    clean_fpr_per_min: float = 0.0
 
 
 @dataclass
@@ -374,6 +380,7 @@ def run_simulation(config: AppConfig) -> SimulationResult:
     rows, all_gaps, all_errors, trust_logs = [], [], [], []
     all_alerts: list[Alert] = []
     seq, total_alerts, total_switches, fb_steps = 0, 0, 0, 0
+    fb_steps_by_follower: dict[int, int] = {i: 0 for i in range(1, n_followers + 1)}
 
     for step_idx in range(n_steps + 1):
         t = round(step_idx * dt, 9)
@@ -401,6 +408,9 @@ def run_simulation(config: AppConfig) -> SimulationResult:
         total_alerts += step_alerts
         total_switches += step_switches
         fb_steps += sum(1 for v in prev_fb.values() if v)
+        for fid, is_fb in prev_fb.items():
+            if is_fb:
+                fb_steps_by_follower[fid] += 1
 
         states = platoon.step(t, dt, latest, prev_fb)
         row, gaps, errors = _record_row(t, states, config)
@@ -415,6 +425,7 @@ def run_simulation(config: AppConfig) -> SimulationResult:
     attack_log_path: Path | None = None
     security_log_path: Path | None = None
     trust_log_path: Path | None = None
+    alerts_log_path: Path | None = None
     detection_table_path: Path | None = None
     sec_tag = "secured_" if secured else ""
     atk_tag = "attacked" if config.attacks.enabled else "baseline"
@@ -422,14 +433,24 @@ def run_simulation(config: AppConfig) -> SimulationResult:
         AttackWindow(e.target_vehicle_id, e.attack_type, e.start_time, e.end_time)
         for e in scheduler.schedule
     ]
-    mean_rec, _ = compute_stability_recovery(df, windows)
+    rec_res = compute_stability_recovery_details(
+        df,
+        windows,
+        error_threshold=config.simulation.stability_error_threshold,
+        hold_duration_s=config.simulation.stability_hold_s,
+    )
     if config.output.save_csv:
         csv_path = out_dir / f"{sec_tag}{atk_tag}.csv"
         df.to_csv(csv_path, index=False)
         attack_log_path = scheduler.export_log(out_dir / "attack_log.csv")
         if Path(attack_log_path).exists():
             windows = extract_attack_windows(attack_log_path)
-            mean_rec, _ = compute_stability_recovery(df, windows)
+            rec_res = compute_stability_recovery_details(
+                df,
+                windows,
+                error_threshold=config.simulation.stability_error_threshold,
+                hold_duration_s=config.simulation.stability_hold_s,
+            )
         security_log_path = out_dir / "security_log.csv"
         sec_cols = ["time", "path", "sender_id", "receiver_id", "epoch", "seq", "accepted", "reject_reason"]
         pd.DataFrame(sec.logs if sec is not None else [], columns=sec_cols).to_csv(
@@ -441,12 +462,20 @@ def run_simulation(config: AppConfig) -> SimulationResult:
             "controller_before", "controller_after", "reason",
         ]
         pd.DataFrame(trust_logs, columns=trust_cols).to_csv(trust_log_path, index=False)
+        alerts_log_path = out_dir / "alerts_log.csv"
+        alert_cols = ["time", "vehicle_id", "rule_name", "severity"]
+        alert_rows = [
+            {"time": a.time, "vehicle_id": a.vehicle_id, "rule_name": a.rule_name, "severity": a.severity}
+            for a in all_alerts
+        ]
+        pd.DataFrame(alert_rows, columns=alert_cols).to_csv(alerts_log_path, index=False)
         detection_table_path = out_dir / "detection_table.csv"
         det_df = compute_detection_table(
             all_alerts,
             windows,
             times=df["time"].tolist(),
             n_vehicles=n_followers,
+            duration_s=config.simulation.sim_duration,
         )
         det_df.to_csv(detection_table_path, index=False)
     if config.output.save_plots:
@@ -455,14 +484,33 @@ def run_simulation(config: AppConfig) -> SimulationResult:
     err_arr = np.asarray(all_errors, dtype=float)
     pdr = channel.delivered_count / channel.sent_count if channel.sent_count else 1.0
     total_foll_steps = max(1, (n_steps + 1) * n_followers)
+    safety = compute_safety_metrics(
+        df,
+        windows,
+        desired_gap=config.platoon.desired_gap,
+        time_headway=config.platoon.time_headway,
+    )
+    overall_fb_pct, per_foll_fb_pct = compute_fallback_duty_cycle(
+        fb_steps_by_follower, n_steps + 1, n_followers
+    )
+    clean_fp_rate = (
+        compute_clean_fpr_per_min(all_alerts, config.simulation.sim_duration)
+        if not config.attacks.enabled
+        else 0.0
+    )
     summary = SimulationSummary(
-        min_inter_vehicle_gap=float(min(all_gaps)),
+        min_inter_vehicle_gap=safety.min_gap_confounded_m,
         collision_count=len(platoon.collisions),
         rms_spacing_error=float(np.sqrt(np.mean(err_arr**2))),
-        max_spacing_error=float(np.max(np.abs(err_arr))),
+        max_spacing_error=safety.worst_spacing_error,
         packet_delivery_ratio=pdr,
         ids_alert_count=total_alerts,
         fallback_ratio=fb_steps / total_foll_steps,
+        worst_spacing_error=safety.worst_spacing_error,
+        min_time_headway_s=safety.min_time_headway_s,
+        attack_window_min_gap_m=safety.attack_window_min_gap_m,
+        fallback_duty_cycle_pct=overall_fb_pct,
+        per_follower_fallback_pct=per_foll_fb_pct,
     )
     return SimulationResult(
         summary=summary,
@@ -470,11 +518,14 @@ def run_simulation(config: AppConfig) -> SimulationResult:
         attack_log_path=str(attack_log_path) if attack_log_path else None,
         security_log_path=str(security_log_path) if security_log_path else None,
         trust_log_path=str(trust_log_path) if trust_log_path else None,
+        alerts_log_path=str(alerts_log_path) if alerts_log_path else None,
         detection_table_path=str(detection_table_path) if detection_table_path else None,
         reject_counts=dict(sec.reject_counts) if sec is not None else {},
         controller_switches=total_switches,
         alerts=tuple(all_alerts),
-        stability_recovery_s=mean_rec,
+        stability_recovery_s=rec_res.mean_recovery_s,
+        stability_status=rec_res.status,
+        clean_fpr_per_min=clean_fp_rate,
     )
 
 
@@ -526,10 +577,17 @@ def main() -> None:
         cfg = replace(cfg, simulation=replace(cfg.simulation, seed=args.seed))
     result = run_simulation(cfg)
     s = result.summary
+    thw_str = f"{s.min_time_headway_s:.2f} s" if np.isfinite(s.min_time_headway_s) else "N/A"
+    atk_gap_str = f"{s.attack_window_min_gap_m:.2f} m" if np.isfinite(s.attack_window_min_gap_m) else "N/A"
+    rec_str = f"{result.stability_recovery_s:.2f} s ({result.stability_status})" if result.stability_recovery_s is not None else result.stability_status
     print(
         f"Collisions: {s.collision_count} | "
-        f"Min gap: {s.min_inter_vehicle_gap:.3f} m | "
-        f"Spacing-error RMS: {s.rms_spacing_error:.4f} m | "
+        f"Worst spacing err: {s.worst_spacing_error:.2f} m | "
+        f"Min THW (>2 m/s): {thw_str} | "
+        f"Atk-win min gap: {atk_gap_str} | "
+        f"Spacing RMS: {s.rms_spacing_error:.3f} m | "
+        f"ACC duty: {s.fallback_duty_cycle_pct:.1f}% | "
+        f"Stability: {rec_str} | "
         f"Switches: {result.controller_switches} | "
         f"Rejects: {result.reject_counts}"
     )

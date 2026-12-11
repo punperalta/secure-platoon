@@ -98,22 +98,30 @@ def _run_paired_task(args: tuple[str, str, int, str]) -> dict[str, object]:
         "config": preset,
         "seed": seed,
         "collisions": s.collision_count,
-        "min_gap": s.min_inter_vehicle_gap,
+        "worst_spacing_error": s.worst_spacing_error,
+        "min_time_headway_s": s.min_time_headway_s,
+        "attack_window_min_gap_m": s.attack_window_min_gap_m,
+        "min_gap": s.min_inter_vehicle_gap,  # Legacy column; confounded by final standstill stop.
         "spacing_error_rms": s.rms_spacing_error,
         "time_to_stability": res.stability_recovery_s if res.stability_recovery_s is not None else float("nan"),
+        "stability_status": res.stability_status,
         "verify_time_per_msg_ms": verify_ms,
         "bytes_per_beacon": cacc_bytes,
         "sealed_bytes_per_beacon": sealed_bytes,
         "controller_switches": res.controller_switches,
         "fallback_ratio": s.fallback_ratio,
+        "fallback_duty_cycle_pct": s.fallback_duty_cycle_pct,
         "pdr": s.packet_delivery_ratio,
         "tpr": float("nan"),
         "fpr": float("nan"),
+        "clean_fp_per_min": float("nan"),
         "detection_latency_s": float("nan"),
         "latency_dos_s": float("nan"),
         "latency_deception_s": float("nan"),
         "latency_replay_s": float("nan"),
     }
+    for fid, pct in sorted(s.per_follower_fallback_pct.items()):
+        row[f"fallback_pct_{fid}"] = pct
 
     if cfg.modes.ids_on:
         from src.attacks import AttackScheduler
@@ -138,6 +146,9 @@ def _run_paired_task(args: tuple[str, str, int, str]) -> dict[str, object]:
         row["detection_latency_s"] = float(lat_vals.mean()) if not lat_vals.empty else float("nan")
         for atype in ("dos", "deception", "replay"):
             row[f"latency_{atype}_s"] = float(by_type.loc[atype, "mean_latency_s"])
+        clean_cfg = replace(cfg, attacks=replace(cfg.attacks, enabled=False))
+        clean_res = run_simulation(clean_cfg)
+        row["clean_fp_per_min"] = clean_res.clean_fpr_per_min
     return row
 
 
@@ -234,9 +245,14 @@ def _run_profile_task(args: tuple[str, str, int]) -> dict[str, object]:
         "profile": profile_name,
         "seed": seed,
         "collisions": s.collision_count,
-        "min_gap": s.min_inter_vehicle_gap,
+        "worst_spacing_error": s.worst_spacing_error,
+        "min_time_headway_s": s.min_time_headway_s,
+        "attack_window_min_gap_m": s.attack_window_min_gap_m,
+        "min_gap": s.min_inter_vehicle_gap,  # Legacy column; confounded by final standstill stop.
         "spacing_error_rms": s.rms_spacing_error,
         "time_to_stability": res.stability_recovery_s if res.stability_recovery_s is not None else float("nan"),
+        "stability_status": res.stability_status,
+        "fallback_duty_cycle_pct": s.fallback_duty_cycle_pct,
         "pdr": s.packet_delivery_ratio,
         "controller_switches": res.controller_switches,
         "ids_alert_count": s.ids_alert_count,
