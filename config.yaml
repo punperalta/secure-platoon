@@ -50,7 +50,7 @@ security:
 
 attacks:
   enabled: false
-  attack_type: "hybrid"   # "hybrid" (Sobol schedule) or single type: "dos", "deception", "replay"
+  attack_type: "hybrid"   # "hybrid" (Sobol schedule) or single type: "dos", "deception", "replay", "insider", "stolen_credential"
   target_vehicle_id: 1    # Default target vehicle ID (used if single-target override)
   attacker_id: 99         # Rogue sender ID for injection/spoofing attacks
   start_time: 15.0        # Attack campaign window start time (seconds)
@@ -58,11 +58,17 @@ attacks:
   num_events: 10          # Number of Sobol-scheduled attack events
   min_duration_s: 2.0     # Minimum attack event duration (seconds)
   max_duration_s: 6.0     # Maximum attack event duration (seconds)
-  attack_types: ["dos", "deception", "replay"]
+  attack_types: ["dos", "deception", "replay", "insider"]
   bias_accel: 2.5         # Deception acceleration bias (m/s^2)
   bias_speed: 2.0         # Deception speed bias (m/s)
   bias_position: 2.0      # Deception position bias (m)
   scale_accel: 1.0        # Deception acceleration scale factor
+  insider_bias_accel: 2.5    # Insider falsified acceleration bias (m/s^2)
+  insider_bias_speed: -3.0   # Insider falsified speed offset (m/s; negative = reports lower speed)
+  insider_bias_position: 3.5 # Insider falsified position offset (m)
+  insider_scale_accel: 1.0   # Insider falsified acceleration scale factor
+  stolen_credential: false   # If true, insider attacks use stolen-credential variant with delayed CA revocation
+  revocation_delay_s: 1.5    # Delay (s) after window start before CA revokes a stolen credential
   replay_delay_s: 2.0     # Delay for replayed beacons (seconds)
   dos_rate_hz: 200.0      # Flooding rate for DoS attacks (beacons/s)
 

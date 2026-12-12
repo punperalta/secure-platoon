@@ -105,6 +105,8 @@ def _plot_detection_latency(summary_df: pd.DataFrame, fig_dir: Path) -> list[Pat
     """Plot IDS detection latency (s) per attack type across IDS-enabled runs."""
     ids_df = summary_df[summary_df["config"].isin(["crypto_ids", "full"])]
     attack_types = ["dos", "deception", "replay"]
+    if "latency_insider_s" in ids_df.columns and ids_df["latency_insider_s"].notna().any():
+        attack_types.append("insider")
     means, cis = [], []
     for atype in attack_types:
         vals = ids_df[f"latency_{atype}_s"].to_numpy(dtype=float)
@@ -112,9 +114,10 @@ def _plot_detection_latency(summary_df: pd.DataFrame, fig_dir: Path) -> list[Pat
         means.append(m)
         cis.append(c)
 
-    fig, ax = plt.subplots(figsize=(6.5, 4.2))
+    fig, ax = plt.subplots(figsize=(6.8, 4.2))
     x = np.arange(len(attack_types))
-    bars = ax.bar(x, means, yerr=cis, capsize=4, color=[PALETTE[3], PALETTE[1], PALETTE[4]], alpha=0.9)
+    colors = [PALETTE[3], PALETTE[1], PALETTE[4], "#e377c2"][: len(attack_types)]
+    bars = ax.bar(x, means, yerr=cis, capsize=4, color=colors, alpha=0.9)
     ax.bar_label(bars, fmt="%.3f s", padding=4, fontsize=8)
     ax.set_xticks(x, attack_types)
     ax.set(xlabel="Attack Type", ylabel="Detection Latency (s)", title="IDS Detection Latency by Attack Type (Mean +/- 95% CI)")

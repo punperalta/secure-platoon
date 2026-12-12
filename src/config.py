@@ -99,6 +99,12 @@ class AttackConfig:
     scale_accel: float
     replay_delay_s: float
     dos_rate_hz: float
+    insider_bias_accel: float = 2.5
+    insider_bias_speed: float = -3.0
+    insider_bias_position: float = 3.5
+    insider_scale_accel: float = 1.0
+    stolen_credential: bool = False
+    revocation_delay_s: float = 1.5
 
 
 @dataclass(frozen=True)
@@ -204,6 +210,12 @@ def load_config(path: str | Path = "config.yaml") -> AppConfig:
             scale_accel=float(atk["scale_accel"]),
             replay_delay_s=float(atk["replay_delay_s"]),
             dos_rate_hz=float(atk["dos_rate_hz"]),
+            insider_bias_accel=float(atk.get("insider_bias_accel", 2.5)),
+            insider_bias_speed=float(atk.get("insider_bias_speed", -3.0)),
+            insider_bias_position=float(atk.get("insider_bias_position", 3.5)),
+            insider_scale_accel=float(atk.get("insider_scale_accel", 1.0)),
+            stolen_credential=bool(atk.get("stolen_credential", False)),
+            revocation_delay_s=float(atk.get("revocation_delay_s", 1.5)),
         ),
         ids=IDSConfig(**raw["ids"]),
         modes=ModesConfig(**raw["modes"]),

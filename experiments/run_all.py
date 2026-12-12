@@ -119,6 +119,7 @@ def _run_paired_task(args: tuple[str, str, int, str]) -> dict[str, object]:
         "latency_dos_s": float("nan"),
         "latency_deception_s": float("nan"),
         "latency_replay_s": float("nan"),
+        "latency_insider_s": float("nan"),
     }
     for fid, pct in sorted(s.per_follower_fallback_pct.items()):
         row[f"fallback_pct_{fid}"] = pct
@@ -144,8 +145,9 @@ def _run_paired_task(args: tuple[str, str, int, str]) -> dict[str, object]:
         row["fpr"] = float(det["fpr"].mean())
         lat_vals = det["mean_latency_s"].dropna()
         row["detection_latency_s"] = float(lat_vals.mean()) if not lat_vals.empty else float("nan")
-        for atype in ("dos", "deception", "replay"):
-            row[f"latency_{atype}_s"] = float(by_type.loc[atype, "mean_latency_s"])
+        for atype in ("dos", "deception", "replay", "insider"):
+            if atype in by_type.index:
+                row[f"latency_{atype}_s"] = float(by_type.loc[atype, "mean_latency_s"])
         clean_cfg = replace(cfg, attacks=replace(cfg.attacks, enabled=False))
         clean_res = run_simulation(clean_cfg)
         row["clean_fp_per_min"] = clean_res.clean_fpr_per_min

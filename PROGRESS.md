@@ -14,6 +14,7 @@
 - [x] Step 6
 - [x] Step 7
 - [x] Step 8
+- [x] Step 9
 
 ## Known bugs
 None.
@@ -160,3 +161,15 @@ None.
   - `.\venv\Scripts\streamlit.exe run dashboard/app.py`
 - **Known bugs:** None. Note: existing `results/summary.csv` and `results/network_profiles.csv` on disk predate Step 8 and do not yet contain the new Step 8 columns until `experiments/run_all.py` is re-run on a fresh/updated CSV (after Step 9 & Step 10). Under `full` seed 42, attacks ending during the final braking-to-stop phase (`t >= 59 s`) leave a static standstill gap offset of `8.38 m` (`-1.62 m` spacing error) after speed hits `0`, so `stability_status` reports `"unrecovered"` for those trailing stop-phase windows.
 - **Next step:** Step 9 (Insider attack)
+
+### Step 9 — Insider attack and stolen-credential delayed revocation
+- **Status:** DONE
+- **What was built:** Added config-controlled `insider` and `stolen_credential` attack support in `config.yaml` and `AttackConfig` (`src/config.py`): added `"insider"` to `attack_types`, intensity parameters (`insider_bias_accel: 2.5`, `insider_bias_speed: -3.0`, `insider_bias_position: 3.5`, `insider_scale_accel: 1.0`), and revocation controls (`stolen_credential: false`, `revocation_delay_s: 1.5`). Extended `AttackScheduler` (`src/attacks.py`) to target compromised followers (`1..n_followers-1`), falsify beacons (`tamper_insider_beacon`, `falsify_insider_payload`), log ground truth to `attack_log.csv`, and invoke valid-credential signing/sealing and delayed CA revocation hooks. Wired insider signing/sealing and lazy deterministic `stolen_identities` revocation into `src/simulate.py`, adding `--attack-type` and `--stolen-credential` CLI flags. Updated `src/metrics.py` (`compute_detection_table` docstrings and default `"insider"` row), `dashboard/app.py` (`ATTACK_COLORS` legends + sidebar `Attack Type` selector), `experiments/run_all.py` (`latency_insider_s`), and `experiments/plots.py`. Added integration tests in `tests/test_integration.py` verifying `process_beacon()` acceptance, crypto-only non-detection, IDS `physical_plausibility` + `cross_check` detection, fallback mitigation, delayed `REVOKED` enforcement in `stolen_credential`, and zero alerts on clean runs.
+- **Files touched:** `config.yaml`, `src/config.py`, `src/attacks.py`, `src/simulate.py`, `src/metrics.py`, `dashboard/app.py`, `experiments/run_all.py`, `experiments/plots.py`, `tests/test_integration.py`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\pytest.exe -v`
+  - `.\venv\Scripts\python.exe -m src.simulate --config crypto --attacks on --attack-type insider --seed 42`
+  - `.\venv\Scripts\python.exe -m src.simulate --config full --attacks on --attack-type insider --seed 42`
+  - `.\venv\Scripts\python.exe -m src.simulate --config full --attacks on --attack-type stolen_credential --seed 42`
+- **Known bugs:** None. Observation on default `insider_bias_accel=2.5` (seed 42): `full` improves `Atk-win min gap` (`7.79 m` vs `6.99 m`), `Min THW` (`1.15 s` vs `1.10 s`), and `Stability` (`0.64 s` vs `3.26 s`) compared to `crypto`, while `Worst spacing err` (`5.33 m` vs `3.45 m`) and `Spacing RMS` (`1.106 m` vs `0.988 m`) are higher due to radar-only ACC tracking leader braking transients more loosely; at higher intensity (`insider_bias_accel=4.0`), `full` also lowers `Worst spacing err` below `crypto`.
+- **Next step:** Step 10 (Attack-intensity sweep and per-attack-type comparison)

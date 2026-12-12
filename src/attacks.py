@@ -7,6 +7,7 @@ scrambled Sobol quasi-random sequence seeded by the simulation's explicit
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -47,7 +48,7 @@ class AttackLogEntry:
 
 
 class AttackScheduler:
-    """Sobol-based attack scheduler and DoS/deception/replay packet injector."""
+    """Sobol-based attack scheduler and DoS/deception/replay/insider injectors."""
 
     def __init__(
         self,
@@ -59,8 +60,27 @@ class AttackScheduler:
         self._config = config
         self._n_followers = n_followers
         self._history: dict[int, list[tuple[float, bytes]]] = {}
+        self._plaintexts: dict[tuple[int, float], Beacon] = {}
+        self._insider_sign_fn: Callable[[Beacon, bool], bytes] | None = None
+        self._insider_seal_fn: Callable[[Beacon, bool], bytes] | None = None
+        self._revoke_fn: Callable[[int, float], None] | None = None
         self.logs: list[AttackLogEntry] = []
         self.schedule: list[ScheduledAttack] = self._build_schedule(rng)
+
+    def set_insider_handlers(
+        self,
+        sign_fn: Callable[[Beacon, bool], bytes] | None,
+        seal_fn: Callable[[Beacon, bool], bytes] | None,
+        revoke_fn: Callable[[int, float], None] | None = None,
+    ) -> None:
+        """Register valid-credential signing, sealing, and revocation callbacks."""
+        self._insider_sign_fn = sign_fn
+        self._insider_seal_fn = seal_fn
+        self._revoke_fn = revoke_fn
+
+    def record_plaintext(self, sender_id: int, send_time: float, beacon: Beacon) -> None:
+        """Cache outgoing plaintext beacon so insider attacks can re-seal leader packets."""
+        self._plaintexts[(sender_id, send_time)] = beacon
 
     def _build_schedule(self, rng: np.random.Generator) -> list[ScheduledAttack]:
         """Generate Sobol-sampled attack windows within configured bounds."""
@@ -70,14 +90,19 @@ class AttackScheduler:
         m = max(1, (cfg.num_events - 1).bit_length())
         samples = Sobol(d=4, scramble=True, seed=rng).random_base2(m)[: cfg.num_events]
         events: list[ScheduledAttack] = []
-        fixed_type = cfg.attack_type if cfg.attack_type in ("dos", "deception", "replay") else None
+        valid_single = ("dos", "deception", "replay", "insider", "stolen_credential")
+        fixed_type = cfg.attack_type if cfg.attack_type in valid_single else None
         for u_start, u_dur, u_target, u_type in samples:
             dur = cfg.min_duration_s + float(u_dur) * (cfg.max_duration_s - cfg.min_duration_s)
             max_start = max(cfg.start_time, cfg.end_time - dur)
             start = cfg.start_time + float(u_start) * (max_start - cfg.start_time)
             end = min(cfg.end_time, start + dur)
-            target = min(self._n_followers - 1, int(float(u_target) * self._n_followers))
             atype = fixed_type or cfg.attack_types[min(len(cfg.attack_types) - 1, int(float(u_type) * len(cfg.attack_types)))]
+            if atype in ("insider", "stolen_credential") and self._n_followers >= 2:
+                # Target compromised followers (1..n_followers-1) so both leader_rx and follower_rx carry beacons.
+                target = 1 + min(self._n_followers - 2, int(float(u_target) * (self._n_followers - 1)))
+            else:
+                target = min(self._n_followers - 1, int(float(u_target) * self._n_followers))
             events.append(ScheduledAttack(round(start, 4), round(end, 4), target, atype))
         return sorted(events, key=lambda e: (e.start_time, e.target_vehicle_id, e.attack_type))
 
@@ -96,6 +121,37 @@ class AttackScheduler:
             speed=max(0.0, beacon.speed + cfg.bias_speed),
             accel=beacon.accel * cfg.scale_accel + cfg.bias_accel,
         )
+
+    def tamper_insider_beacon(self, beacon: Beacon) -> Beacon:
+        """Apply insider falsification offsets to a beacon (signed with valid keys)."""
+        cfg = self._config
+        return Beacon(
+            sender_id=beacon.sender_id,
+            seq=beacon.seq,
+            timestamp=beacon.timestamp,
+            position=beacon.position + cfg.insider_bias_position,
+            speed=max(0.0, beacon.speed + cfg.insider_bias_speed),
+            accel=beacon.accel * cfg.insider_scale_accel + cfg.insider_bias_accel,
+        )
+
+    def falsify_insider_payload(
+        self,
+        pkt: Packet,
+        *,
+        secured: bool = False,
+        use_stolen: bool = False,
+    ) -> bytes:
+        """Falsify payload and re-sign/re-seal with valid (or stolen) credentials."""
+        if not secured:
+            return self.tamper_insider_beacon(Beacon.from_bytes(pkt.payload)).to_bytes()
+        if pkt.payload.startswith(b"SBv1:") and self._insider_sign_fn is not None:
+            beacon, _, _ = deserialize_signed_beacon(pkt.payload)
+            return self._insider_sign_fn(self.tamper_insider_beacon(beacon), use_stolen)
+        if pkt.payload.startswith(b"SLv1:") and self._insider_seal_fn is not None:
+            orig = self._plaintexts.get((pkt.sender_id, pkt.send_time))
+            if orig is not None:
+                return self._insider_seal_fn(self.tamper_insider_beacon(orig), use_stolen)
+        return pkt.payload
 
     def tamper_payload(self, payload: bytes, secured: bool = False) -> bytes:
         """Tamper beacon bytes without keys; secured mode invalidates sig/AEAD."""
@@ -150,6 +206,25 @@ class AttackScheduler:
                 if replayed is not None:
                     self.logs.append(AttackLogEntry(pkt.send_time, ev.target_vehicle_id, "replay", ev.start_time, ev.end_time))
                     return Packet(pkt.sender_id, pkt.receiver_id, pkt.send_time, pkt.delivery_time, replayed)
+        for ev in active:
+            if ev.attack_type in ("insider", "stolen_credential") and ev.target_vehicle_id == pkt.sender_id:
+                use_stolen = (ev.attack_type == "stolen_credential") or self._config.stolen_credential
+                if (
+                    use_stolen
+                    and self._revoke_fn is not None
+                    and pkt.send_time >= ev.start_time + self._config.revocation_delay_s - 1e-9
+                ):
+                    self._revoke_fn(ev.target_vehicle_id, pkt.send_time)
+                self.logs.append(
+                    AttackLogEntry(pkt.send_time, ev.target_vehicle_id, ev.attack_type, ev.start_time, ev.end_time)
+                )
+                return Packet(
+                    pkt.sender_id,
+                    pkt.receiver_id,
+                    pkt.send_time,
+                    pkt.delivery_time,
+                    self.falsify_insider_payload(pkt, secured=secured, use_stolen=use_stolen),
+                )
         return pkt
 
     def export_log(self, path: str | Path) -> Path:

@@ -78,8 +78,32 @@ class _SecurityContext:
     epoch_length: float
     next_epoch_time: float
     follower_last_seq: dict[int, int] = field(default_factory=dict)
+    stolen_identities: dict[int, VehicleIdentity] = field(default_factory=dict)
+    revoked_stolen_vehicles: set[int] = field(default_factory=set)
     logs: list[dict[str, object]] = field(default_factory=list)
     reject_counts: Counter[str] = field(default_factory=Counter)
+
+
+def _get_insider_identity(
+    sec: _SecurityContext,
+    vehicle_id: int,
+    use_stolen: bool,
+    valid_to: float,
+    seed: int,
+) -> VehicleIdentity:
+    """Return valid or stolen CA-signed identity for an insider-compromised vehicle."""
+    if not use_stolen:
+        return sec.identities[vehicle_id]
+    if vehicle_id not in sec.stolen_identities:
+        stolen_rng = np.random.default_rng(seed + 10007 + vehicle_id)
+        sec.stolen_identities[vehicle_id] = VehicleIdentity.create(
+            vehicle_id,
+            sec.ca,
+            valid_from=0.0,
+            valid_to=valid_to,
+            rng=stolen_rng,
+        )
+    return sec.stolen_identities[vehicle_id]
 
 
 def create_rng(seed: int) -> np.random.Generator:
@@ -115,6 +139,7 @@ def _broadcast_beacons(
     channel: V2XChannel,
     sec: _SecurityContext | None,
     rng: np.random.Generator,
+    scheduler: AttackScheduler | None = None,
 ) -> None:
     """Broadcast predecessor->follower beacons and (when secured) follower->leader sealed beacons."""
     n_followers = len(platoon.vehicles) - 1
@@ -132,6 +157,8 @@ def _broadcast_beacons(
         for fid in range(1, n_followers + 1):
             st = platoon.vehicles[fid].state
             fb = Beacon(fid, seq, t, st.position, st.speed, st.accel)
+            if scheduler is not None:
+                scheduler.record_plaintext(fid, t, fb)
             sig = sign_beacon(fb, sec.identities[fid])
             sealed = seal(
                 fb,
@@ -353,6 +380,33 @@ def run_simulation(config: AppConfig) -> SimulationResult:
         channel.set_hook(lambda pkt: scheduler.on_packet(pkt, secured=secured))
 
     sec = _init_security_context(config, rng) if secured else None
+    if sec is not None and config.attacks.enabled:
+        valid_to = max(config.security.cert_validity_s, config.simulation.sim_duration + 1.0)
+        seed_val = config.simulation.seed
+
+        def _insider_sign(b: Beacon, use_stolen: bool) -> bytes:
+            ident = _get_insider_identity(sec, b.sender_id, use_stolen, valid_to, seed_val)
+            return serialize_signed_beacon(b, sign_beacon(b, ident), ident.cert)
+
+        def _insider_seal(b: Beacon, use_stolen: bool) -> bytes:
+            ident = _get_insider_identity(sec, b.sender_id, use_stolen, valid_to, seed_val)
+            sealed_b = seal(
+                b,
+                sign_beacon(b, ident),
+                ident.cert,
+                sec.key_manager.public_key_bytes,
+                sec.key_manager.current_epoch,
+                rng=rng,
+            )
+            return serialize_sealed_beacon(sealed_b)
+
+        def _revoke_stolen(vid: int, _t: float) -> None:
+            if vid not in sec.revoked_stolen_vehicles:
+                ident = _get_insider_identity(sec, vid, True, valid_to, seed_val)
+                sec.ca.revoke(ident.cert.serial)
+                sec.revoked_stolen_vehicles.add(vid)
+
+        scheduler.set_insider_handlers(_insider_sign, _insider_seal, _revoke_stolen)
     n_followers = config.simulation.n_followers
     ids = (
         RuleBasedIDS(
@@ -388,7 +442,7 @@ def run_simulation(config: AppConfig) -> SimulationResult:
             sec.key_manager.advance_epoch()
             sec.next_epoch_time += sec.epoch_length
         if step_idx % beacon_steps == 0:
-            _broadcast_beacons(t, seq, platoon, channel, sec, rng)
+            _broadcast_beacons(t, seq, platoon, channel, sec, rng, scheduler=scheduler)
             seq += 1
         obs = _process_received_packets(
             channel.receive(t), t, latest, sec, config.security.delta_T
@@ -552,6 +606,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--config-file", default="config.yaml", help="Path to config YAML.")
     parser.add_argument("--config", choices=["none", "crypto", "crypto_ids", "full"], default=None)
     parser.add_argument("--attacks", choices=["on", "off"], default=None)
+    parser.add_argument(
+        "--attack-type",
+        choices=["hybrid", "dos", "deception", "replay", "insider", "stolen_credential"],
+        default=None,
+    )
+    parser.add_argument("--stolen-credential", choices=["on", "off"], default=None)
     parser.add_argument("--security", choices=["on", "off"], default=None)
     parser.add_argument("--ids", choices=["on", "off"], default=None)
     parser.add_argument("--fallback", choices=["on", "off"], default=None)
@@ -567,6 +627,10 @@ def main() -> None:
         cfg = apply_config_preset(cfg, args.config)
     if args.attacks is not None:
         cfg = replace(cfg, attacks=replace(cfg.attacks, enabled=(args.attacks == "on")))
+    if args.attack_type is not None:
+        cfg = replace(cfg, attacks=replace(cfg.attacks, attack_type=args.attack_type))
+    if args.stolen_credential is not None:
+        cfg = replace(cfg, attacks=replace(cfg.attacks, stolen_credential=(args.stolen_credential == "on")))
     if args.security is not None:
         cfg = replace(cfg, modes=replace(cfg.modes, security_on=(args.security == "on")))
     if args.ids is not None:

@@ -5,13 +5,24 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import pytest
 
+from src.attacks import AttackScheduler
 from src.beacon import Beacon
 from src.config import load_config
 from src.platoon import Platoon
-from src.security import RejectReason
+from src.security import (
+    CertificateAuthority,
+    LeaderKeyManager,
+    RejectReason,
+    SecurityReceiverState,
+    VehicleIdentity,
+    process_beacon,
+    seal,
+    sign_beacon,
+)
 import src.simulate as sim_mod
 
 
@@ -189,3 +200,135 @@ def test_fallback_switches_and_recovers_and_respects_flags(
     res_no_ids = sim_mod.run_simulation(cfg_no_ids)
     assert res_no_ids.summary.ids_alert_count == 0
     assert res_no_ids.controller_switches == 0
+
+
+def test_insider_beacon_passes_process_beacon_and_ids_detects_while_clean_has_zero_alerts(
+    tmp_path: Path,
+) -> None:
+    """Insider falsified beacons pass process_beacon; crypto-only misses them; IDS+fallback mitigates."""
+    # 1. Direct process_beacon check: valid credentials + falsified insider kinematics pass crypto
+    rng = np.random.default_rng(42)
+    ca = CertificateAuthority(cert_validity_s=300.0, rng=rng)
+    ident = VehicleIdentity.create(1, ca, valid_from=0.0, valid_to=300.0, rng=rng)
+    km = LeaderKeyManager(rng=rng, initial_epoch=0)
+    state = SecurityReceiverState(ca=ca, key_manager=km, delta_T=0.15)
+
+    base = load_config("config.yaml")
+    sched = AttackScheduler(replace(base.attacks, enabled=True, attack_type="insider"), rng, n_followers=5)
+    true_beacon = Beacon(sender_id=1, seq=1, timestamp=10.0, position=200.0, speed=20.0, accel=0.0)
+    falsified = sched.tamper_insider_beacon(true_beacon)
+    assert falsified.position != true_beacon.position
+    assert falsified.accel != true_beacon.accel
+
+    sig = sign_beacon(falsified, ident)
+    sealed = seal(falsified, sig, ident.cert, km.public_key_bytes, km.current_epoch, rng=rng)
+    proc_res = process_beacon(sealed, now=10.02, state=state)
+    assert proc_res.accepted is True
+    assert proc_res.reject_reason is None
+    assert proc_res.beacon == falsified
+
+    # 2. End-to-end comparison: crypto vs crypto_ids vs full under insider attack
+    insider_atk = replace(
+        base.attacks,
+        enabled=True,
+        attack_type="insider",
+        start_time=5.0,
+        end_time=20.0,
+        num_events=4,
+        min_duration_s=3.0,
+        max_duration_s=5.0,
+        insider_bias_accel=4.0,
+        insider_bias_speed=-3.0,
+        insider_bias_position=3.5,
+    )
+    cfg_crypto = replace(
+        sim_mod.apply_config_preset(base, "crypto"),
+        simulation=replace(base.simulation, sim_duration=25.0, seed=42),
+        attacks=insider_atk,
+        output=replace(base.output, results_dir=str(tmp_path / "crypto"), save_csv=True, save_plots=False),
+    )
+    res_crypto = sim_mod.run_simulation(cfg_crypto)
+    assert res_crypto.reject_counts == {}
+    assert res_crypto.summary.ids_alert_count == 0
+    atk_df = pd.read_csv(res_crypto.attack_log_path)
+    assert set(atk_df["type"]) == {"insider"}
+
+    cfg_ids = replace(
+        sim_mod.apply_config_preset(base, "crypto_ids"),
+        simulation=replace(base.simulation, sim_duration=25.0, seed=42),
+        attacks=insider_atk,
+        output=replace(base.output, results_dir=str(tmp_path / "crypto_ids"), save_csv=True, save_plots=False),
+    )
+    res_ids = sim_mod.run_simulation(cfg_ids)
+    alerts_df = pd.read_csv(res_ids.alerts_log_path)
+    assert "physical_plausibility" in set(alerts_df["rule_name"])
+    assert "cross_check" in set(alerts_df["rule_name"])
+    det_df = pd.read_csv(res_ids.detection_table_path).set_index("attack_type")
+    assert det_df.loc["insider", "tpr"] == pytest.approx(1.0)
+
+    cfg_full = replace(
+        sim_mod.apply_config_preset(base, "full"),
+        simulation=replace(base.simulation, sim_duration=25.0, seed=42),
+        attacks=insider_atk,
+        output=replace(base.output, results_dir=str(tmp_path / "full"), save_csv=True, save_plots=False),
+    )
+    res_full = sim_mod.run_simulation(cfg_full)
+    assert res_full.controller_switches > 0
+    assert res_full.summary.fallback_duty_cycle_pct > 0.0
+    assert res_full.summary.worst_spacing_error < res_crypto.summary.worst_spacing_error
+
+    # 3. Clean run still produces zero IDS alerts
+    cfg_clean = replace(
+        sim_mod.apply_config_preset(base, "full"),
+        simulation=replace(base.simulation, sim_duration=25.0, seed=42),
+        attacks=replace(insider_atk, enabled=False),
+        output=replace(base.output, results_dir=str(tmp_path / "clean"), save_csv=True, save_plots=False),
+    )
+    res_clean = sim_mod.run_simulation(cfg_clean)
+    assert res_clean.summary.ids_alert_count == 0
+    assert res_clean.clean_fpr_per_min == pytest.approx(0.0)
+
+
+def test_stolen_credential_revoked_after_delay(tmp_path: Path) -> None:
+    """Stolen credential passes before revocation_delay_s and fails with REVOKED afterward."""
+    base = load_config("config.yaml")
+    cfg = replace(
+        sim_mod.apply_config_preset(base, "full"),
+        simulation=replace(base.simulation, sim_duration=22.0, seed=42),
+        attacks=replace(
+            base.attacks,
+            enabled=True,
+            attack_type="stolen_credential",
+            start_time=5.0,
+            end_time=15.0,
+            num_events=1,
+            min_duration_s=5.0,
+            max_duration_s=5.0,
+            revocation_delay_s=1.5,
+        ),
+        output=replace(base.output, results_dir=str(tmp_path / "stolen"), save_csv=True, save_plots=False),
+    )
+    res = sim_mod.run_simulation(cfg)
+    assert res.reject_counts.get(RejectReason.REVOKED.value, 0) > 0
+
+    atk_df = pd.read_csv(res.attack_log_path)
+    win_start = float(atk_df["start"].iloc[0])
+    win_end = float(atk_df["end"].iloc[0])
+    target_vid = int(atk_df["vehicle"].iloc[0])
+
+    sec_df = pd.read_csv(res.security_log_path)
+    target_pkts = sec_df[sec_df["sender_id"] == target_vid]
+    # Before revocation delay expires, stolen-cert packets are accepted
+    pre_rev = target_pkts[(target_pkts["time"] >= win_start) & (target_pkts["time"] < win_start + 1.4)]
+    assert not pre_rev.empty
+    assert (pre_rev["accepted"] == True).all()  # noqa: E712
+
+    # After revocation delay expires inside window, stolen-cert packets fail with REVOKED
+    post_rev = target_pkts[(target_pkts["time"] >= win_start + 1.6) & (target_pkts["time"] <= win_end)]
+    assert not post_rev.empty
+    assert (post_rev["reject_reason"] == RejectReason.REVOKED.value).any()
+
+    # After attack window ends, legitimate vehicle's own unrevoked cert resumes cleanly
+    after_win = target_pkts[target_pkts["time"] > win_end + 0.2]
+    assert not after_win.empty
+    assert (after_win["accepted"] == True).all()  # noqa: E712

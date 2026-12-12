@@ -44,7 +44,13 @@ RESULTS_DIR = _REPO_ROOT / "results"
 CONFIG_PATH = _REPO_ROOT / "config.yaml"
 
 PALETTE = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b"]
-ATTACK_COLORS = {"dos": "#d62728", "deception": "#ff7f0e", "replay": "#9467bd"}
+ATTACK_COLORS = {
+    "dos": "#d62728",
+    "deception": "#ff7f0e",
+    "replay": "#9467bd",
+    "insider": "#e377c2",
+    "stolen_credential": "#8c564b",
+}
 
 
 def _expected_csv_name(preset: str, attacks_on: bool) -> str:
@@ -59,6 +65,7 @@ def _run_sim_subprocess(
     network_profile: str,
     seed: int,
     attacks_on: bool,
+    attack_type: str = "hybrid",
 ) -> tuple[bool, str]:
     """Run ``src.simulate`` in a subprocess with a temp YAML setting network profile."""
     raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
@@ -77,6 +84,8 @@ def _run_sim_subprocess(
             preset,
             "--attacks",
             "on" if attacks_on else "off",
+            "--attack-type",
+            attack_type,
             "--seed",
             str(seed),
         ]
@@ -508,10 +517,15 @@ def render_dashboard() -> None:
         network_profile = st.selectbox("Network Profile", ["6g", "dsrc"], index=0)
         seed = int(st.number_input("RNG Seed", min_value=0, max_value=999999, value=42, step=1))
         attacks_on = st.toggle("Attacks Enabled", value=True)
+        attack_type = st.selectbox(
+            "Attack Type",
+            ["hybrid", "insider", "stolen_credential", "dos", "deception", "replay"],
+            index=0,
+        )
 
         if st.button("Run simulation", type="primary", use_container_width=True):
             with st.spinner("Running simulation..."):
-                ok, log_out = _run_sim_subprocess(preset, network_profile, seed, attacks_on)
+                ok, log_out = _run_sim_subprocess(preset, network_profile, seed, attacks_on, attack_type)
             if ok:
                 st.success("Simulation completed.")
             else:

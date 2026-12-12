@@ -22,6 +22,14 @@ Per-attack-type definition of "detected":
     - **dos**: At least one IDS alert for the target vehicle inside
       ``[start, end]``, specifically behavioral IDS ``silence`` (missed beacons
       beyond ``silence_periods * beacon_period``) or ``rate_anomaly`` alerts.
+    - **insider**: At least one IDS alert for the target vehicle inside
+      ``[start, end]`` via behavioral rules (``physical_plausibility`` and
+      ``cross_check``), because the compromised insider holds valid keys and
+      passes cryptographic, certificate, and freshness checks.
+    - **stolen_credential**: Same as ``insider`` during the initial
+      ``revocation_delay_s`` window (caught only by behavioral IDS rules), and
+      additionally triggers ``crypto_reject`` (``REVOKED``) once the CA revokes
+      the stolen certificate.
 """
 
 from __future__ import annotations
@@ -250,7 +258,7 @@ def compute_detection_table(
     times: Sequence[float] | None = None,
     total_steps: int | None = None,
     n_vehicles: int = 5,
-    attack_types: Sequence[str] = ("dos", "deception", "replay"),
+    attack_types: Sequence[str] = ("dos", "deception", "replay", "insider"),
     duration_s: float | None = None,
 ) -> pd.DataFrame:
     """Compute per-attack-type TPR, FPR, false alarms/min, and detection latency.
@@ -267,6 +275,11 @@ def compute_detection_table(
           from ``STALE``/``REPLAY_SEQ``, reflecting the crypto/replay layer).
         - **dos**: Detected if at least one IDS alert is emitted for ``vehicle``
           within ``[start, end]`` via ``silence`` or ``rate_anomaly`` rules.
+        - **insider**: Detected if at least one behavioral IDS alert
+          (``physical_plausibility``, ``cross_check``) is emitted for
+          ``vehicle`` within ``[start, end]``; valid credentials bypass Layer 1.
+        - **stolen_credential**: Detected via behavioral IDS alerts before CA
+          revocation and via ``crypto_reject`` (``REVOKED``) afterward.
 
     Other columns:
         - **FPR**: outside-any-window alerts attributed to each attack family
@@ -297,8 +310,13 @@ def compute_detection_table(
         a for a in alerts if not any(_in_window(a, w) for w in attack_windows)
     ]
 
+    effective_types = list(attack_types)
+    for w in attack_windows:
+        if w.attack_type not in effective_types:
+            effective_types.append(w.attack_type)
+
     rows: list[dict[str, object]] = []
-    for atype in attack_types:
+    for atype in effective_types:
         typed_wins = [w for w in attack_windows if w.attack_type == atype]
         latencies: list[float] = []
         detected = 0
