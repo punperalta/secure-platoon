@@ -1,11 +1,16 @@
-"""Batch experiment runner across configs, platoon sizes, and V2X profiles.
+"""Batch experiment runner across configs, platoon sizes, intensities, and attacks.
 
-Runs four experiments and saves tidy CSV outputs under ``results/``:
+Runs benchmark experiments and saves tidy CSV outputs under ``results/``:
 1. Paired 4-config (``none``, ``crypto``, ``crypto_ids``, ``full``) x N-seed matrix
    with resumable execution -> ``results/summary.csv``.
-2. Sequential vs. parallel batch verification scaling -> ``results/verify_scaling.csv``.
+2. Sequential vs. parallel batch vs. sign verification microbenchmark (100+
+   repeats, mean & 95% CI) -> ``results/verify_scaling.csv``.
 3. 6G vs. DSRC network profile comparison (``full`` mode) -> ``results/network_profiles.csv``.
 4. Forward-privacy epoch key theft demonstration -> ``results/forward_privacy.csv``.
+5. Attack-intensity sweep (``bias_accel`` in ``[1, 2.5, 4, 6]``) across all 4
+   configs x N seeds -> ``results/intensity_sweep.csv``.
+6. Per-attack-type comparison (``dos``, ``deception``, ``replay``, ``insider``
+   alone) across all 4 configs x N seeds -> ``results/per_attack.csv``.
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ import time
 
 import numpy as np
 import pandas as pd
+from scipy import stats
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
@@ -48,6 +54,19 @@ from src.security import (  # noqa: E402
 from src.simulate import apply_config_preset, run_simulation  # noqa: E402
 
 CONFIG_PRESETS: tuple[str, ...] = ("none", "crypto", "crypto_ids", "full")
+INTENSITY_LEVELS: tuple[float, ...] = (1.0, 2.5, 4.0, 6.0)
+PER_ATTACK_TYPES: tuple[str, ...] = ("dos", "deception", "replay", "insider")
+
+
+def _ci95_half_width(values: list[float]) -> float:
+    """Return 95% t-interval half-width for repeated timing measurements."""
+    arr = np.asarray(values, dtype=float)
+    arr = arr[~np.isnan(arr)]
+    if len(arr) <= 1:
+        return 0.0
+    sem = float(np.std(arr, ddof=1) / np.sqrt(len(arr)))
+    t_crit = float(stats.t.ppf(0.975, df=len(arr) - 1))
+    return t_crit * sem
 
 
 def _measure_crypto_cost(cfg: AppConfig, seed: int) -> tuple[float, int, int]:
@@ -162,7 +181,10 @@ def run_paired_matrix(
 ) -> pd.DataFrame:
     """Run 4-config x N-seed paired experiment with resumable CSV output."""
     out_path = results_dir / "summary.csv"
+    required_cols = {"worst_spacing_error", "min_time_headway_s", "latency_insider_s"}
     existing = pd.read_csv(out_path) if out_path.exists() else pd.DataFrame()
+    if not existing.empty and not required_cols.issubset(existing.columns):
+        existing = pd.DataFrame()
     done = (
         {(str(r["config"]), int(r["seed"])) for r in existing.to_dict("records")}
         if not existing.empty
@@ -191,8 +213,12 @@ def run_paired_matrix(
     return pd.read_csv(out_path)
 
 
-def run_verify_scaling(results_dir: Path, sizes: tuple[int, ...] = (5, 10, 20, 30, 50)) -> pd.DataFrame:
-    """Experiment 2: measure sequential vs. parallel batch verify time across platoon sizes."""
+def run_verify_scaling(
+    results_dir: Path,
+    sizes: tuple[int, ...] = (5, 10, 20, 30, 50),
+    n_repeats: int = 100,
+) -> pd.DataFrame:
+    """Experiment 2: repeat sign, full-pipeline verify, and batch verify ``n_repeats`` times."""
     rng = np.random.default_rng(42)
     ca = CertificateAuthority(cert_validity_s=300.0, rng=rng)
     km = LeaderKeyManager(rng=rng, initial_epoch=0)
@@ -201,27 +227,47 @@ def run_verify_scaling(results_dir: Path, sizes: tuple[int, ...] = (5, 10, 20, 3
 
     rows: list[dict[str, object]] = []
     for n in sizes:
-        sealed = []
-        for i in range(n):
-            b = Beacon(i, 1, 10.0, 100.0 + i * 25.0, 20.0, 0.0)
-            sealed.append(seal(b, sign_beacon(b, identities[i]), identities[i].cert, km.public_key_bytes, 0, rng=rng))
+        beacons = [
+            Beacon(i, 1, 10.0, 100.0 + i * 25.0, 20.0, 0.0)
+            for i in range(n)
+        ]
+        sign_totals, seq_totals, batch_totals = [], [], []
+        for rep in range(n_repeats):
+            t0 = time.perf_counter()
+            sigs = [sign_beacon(b, identities[i]) for i, b in enumerate(beacons)]
+            sign_totals.append((time.perf_counter() - t0) * 1000.0)
 
-        seq_times, batch_times = [], []
-        for _ in range(3):
+            sealed = [
+                seal(b, sig, identities[i].cert, km.public_key_bytes, 0, rng=rng)
+                for i, (b, sig) in enumerate(zip(beacons, sigs))
+            ]
             s_res = verify_sequential(sealed, 10.01, SecurityReceiverState(ca=ca, key_manager=km, delta_T=0.15))
             b_res = verify_batch(sealed, 10.01, SecurityReceiverState(ca=ca, key_manager=km, delta_T=0.15), max_workers=4)
-            seq_times.append(s_res.batch_time_s * 1000.0)
-            batch_times.append(b_res.batch_time_s * 1000.0)
+            seq_totals.append(s_res.batch_time_s * 1000.0)
+            batch_totals.append(b_res.batch_time_s * 1000.0)
 
-        seq_ms = float(np.mean(seq_times))
-        batch_ms = float(np.mean(batch_times))
+        sign_mean = float(np.mean(sign_totals))
+        sign_ci = _ci95_half_width(sign_totals)
+        seq_mean = float(np.mean(seq_totals))
+        seq_ci = _ci95_half_width(seq_totals)
+        batch_mean = float(np.mean(batch_totals))
+        batch_ci = _ci95_half_width(batch_totals)
         rows.append(
             {
                 "platoon_size": n,
-                "seq_total_ms": seq_ms,
-                "batch_total_ms": batch_ms,
-                "seq_per_msg_ms": seq_ms / n,
-                "batch_per_msg_ms": batch_ms / n,
+                "repeats": n_repeats,
+                "sign_total_ms": sign_mean,
+                "sign_total_ci95_ms": sign_ci,
+                "sign_per_msg_ms": sign_mean / n,
+                "sign_per_msg_ci95_ms": sign_ci / n,
+                "seq_total_ms": seq_mean,
+                "seq_total_ci95_ms": seq_ci,
+                "seq_per_msg_ms": seq_mean / n,
+                "seq_per_msg_ci95_ms": seq_ci / n,
+                "batch_total_ms": batch_mean,
+                "batch_total_ci95_ms": batch_ci,
+                "batch_per_msg_ms": batch_mean / n,
+                "batch_per_msg_ci95_ms": batch_ci / n,
             }
         )
     df = pd.DataFrame(rows)
@@ -278,6 +324,174 @@ def run_network_profiles(
     return df
 
 
+def _run_intensity_task(args: tuple[str, float, str, int]) -> dict[str, object]:
+    """Execute one ``(bias_accel, config_preset, seed)`` run for Experiment 5."""
+    config_path, bias_accel, preset, seed = args
+    base = load_config(config_path)
+    cfg = apply_config_preset(base, preset)
+    cfg = replace(
+        cfg,
+        simulation=replace(cfg.simulation, seed=seed),
+        attacks=replace(
+            cfg.attacks,
+            enabled=True,
+            attack_type="hybrid",
+            bias_accel=bias_accel,
+            insider_bias_accel=bias_accel,
+        ),
+        output=replace(cfg.output, save_csv=False, save_plots=False),
+    )
+    res = run_simulation(cfg)
+    s = res.summary
+    return {
+        "bias_accel": bias_accel,
+        "config": preset,
+        "seed": seed,
+        "collisions": s.collision_count,
+        "had_collision": 1 if s.collision_count > 0 else 0,
+        "worst_spacing_error": s.worst_spacing_error,
+        "min_time_headway_s": s.min_time_headway_s,
+        "attack_window_min_gap_m": s.attack_window_min_gap_m,
+        "spacing_error_rms": s.rms_spacing_error,
+        "fallback_duty_cycle_pct": s.fallback_duty_cycle_pct,
+        "controller_switches": res.controller_switches,
+    }
+
+
+def run_intensity_sweep(
+    config_path: Path,
+    seeds: list[int],
+    results_dir: Path,
+    workers: int,
+    intensities: tuple[float, ...] = INTENSITY_LEVELS,
+) -> pd.DataFrame:
+    """Experiment 5: sweep deception/insider ``bias_accel`` across all 4 configs x N seeds."""
+    out_path = results_dir / "intensity_sweep.csv"
+    existing = pd.read_csv(out_path) if out_path.exists() else pd.DataFrame()
+    done = (
+        {(float(r["bias_accel"]), str(r["config"]), int(r["seed"])) for r in existing.to_dict("records")}
+        if not existing.empty
+        else set()
+    )
+    tasks = [
+        (str(config_path), float(b), preset, seed)
+        for b in intensities
+        for preset in CONFIG_PRESETS
+        for seed in seeds
+        if (float(b), preset, seed) not in done
+    ]
+    if not tasks:
+        return existing
+
+    rows = existing.to_dict("records") if not existing.empty else []
+    order = {p: idx for idx, p in enumerate(CONFIG_PRESETS)}
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        for item in pool.map(_run_intensity_task, tasks):
+            rows.append(item)
+    df_now = pd.DataFrame(rows)
+    df_now["_ord"] = df_now["config"].map(order)
+    df_now = df_now.sort_values(["bias_accel", "_ord", "seed"]).drop(columns=["_ord"])
+    df_now.to_csv(out_path, index=False)
+    return df_now
+
+
+def _run_per_attack_task(args: tuple[str, str, str, int]) -> dict[str, object]:
+    """Execute one ``(attack_type, config_preset, seed)`` run for Experiment 6."""
+    config_path, atype, preset, seed = args
+    base = load_config(config_path)
+    cfg = apply_config_preset(base, preset)
+    cfg = replace(
+        cfg,
+        simulation=replace(cfg.simulation, seed=seed),
+        attacks=replace(cfg.attacks, enabled=True, attack_type=atype),
+        output=replace(cfg.output, save_csv=False, save_plots=False),
+    )
+    res = run_simulation(cfg)
+    s = res.summary
+    tpr = float("nan")
+    fpr = float("nan")
+    det_lat = float("nan")
+    if cfg.modes.ids_on:
+        from src.attacks import AttackScheduler
+
+        sched = AttackScheduler(
+            cfg.attacks, np.random.default_rng(seed), n_followers=cfg.simulation.n_followers
+        )
+        windows = [
+            AttackWindow(e.target_vehicle_id, e.attack_type, e.start_time, e.end_time)
+            for e in sched.schedule
+        ]
+        n_steps = int(round(cfg.simulation.sim_duration / cfg.simulation.dt)) + 1
+        times = [round(k * cfg.simulation.dt, 9) for k in range(n_steps)]
+        det = compute_detection_table(
+            res.alerts,
+            windows,
+            times=times,
+            n_vehicles=cfg.simulation.n_followers,
+            attack_types=(atype,),
+        )
+        if not det.empty:
+            tpr = float(det["tpr"].iloc[0])
+            fpr = float(det["fpr"].iloc[0])
+            det_lat = float(det["mean_latency_s"].iloc[0])
+
+    return {
+        "attack_type": atype,
+        "config": preset,
+        "seed": seed,
+        "collisions": s.collision_count,
+        "had_collision": 1 if s.collision_count > 0 else 0,
+        "worst_spacing_error": s.worst_spacing_error,
+        "min_time_headway_s": s.min_time_headway_s,
+        "attack_window_min_gap_m": s.attack_window_min_gap_m,
+        "spacing_error_rms": s.rms_spacing_error,
+        "fallback_duty_cycle_pct": s.fallback_duty_cycle_pct,
+        "controller_switches": res.controller_switches,
+        "tpr": tpr,
+        "fpr": fpr,
+        "detection_latency_s": det_lat,
+    }
+
+
+def run_per_attack_comparison(
+    config_path: Path,
+    seeds: list[int],
+    results_dir: Path,
+    workers: int,
+    attack_types: tuple[str, ...] = PER_ATTACK_TYPES,
+) -> pd.DataFrame:
+    """Experiment 6: evaluate each attack type alone across all 4 configs x N seeds."""
+    out_path = results_dir / "per_attack.csv"
+    existing = pd.read_csv(out_path) if out_path.exists() else pd.DataFrame()
+    done = (
+        {(str(r["attack_type"]), str(r["config"]), int(r["seed"])) for r in existing.to_dict("records")}
+        if not existing.empty
+        else set()
+    )
+    tasks = [
+        (str(config_path), atype, preset, seed)
+        for atype in attack_types
+        for preset in CONFIG_PRESETS
+        for seed in seeds
+        if (atype, preset, seed) not in done
+    ]
+    if not tasks:
+        return existing
+
+    rows = existing.to_dict("records") if not existing.empty else []
+    atk_order = {a: idx for idx, a in enumerate(attack_types)}
+    cfg_order = {p: idx for idx, p in enumerate(CONFIG_PRESETS)}
+    with ProcessPoolExecutor(max_workers=workers) as pool:
+        for item in pool.map(_run_per_attack_task, tasks):
+            rows.append(item)
+    df_now = pd.DataFrame(rows)
+    df_now["_aord"] = df_now["attack_type"].map(atk_order)
+    df_now["_cord"] = df_now["config"].map(cfg_order)
+    df_now = df_now.sort_values(["_aord", "_cord", "seed"]).drop(columns=["_aord", "_cord"])
+    df_now.to_csv(out_path, index=False)
+    return df_now
+
+
 def run_experiment_matrix(
     base_config: AppConfig,
     output_dir: Path,
@@ -285,17 +499,27 @@ def run_experiment_matrix(
     config_path: Path = Path("config.yaml"),
     n_seeds: int = 20,
     workers: int | None = None,
+    crypto_repeats: int = 100,
+    only: str = "all",
 ) -> None:
-    """Execute all 4 benchmark experiments and write CSV artifacts."""
+    """Execute selected benchmark experiments and write CSV artifacts."""
     del base_config
     output_dir.mkdir(parents=True, exist_ok=True)
     seeds = [42 + i for i in range(n_seeds)]
     n_workers = workers or min(4, max(1, os.cpu_count() or 2))
 
-    run_paired_matrix(config_path, seeds, output_dir, n_workers)
-    run_verify_scaling(output_dir)
-    run_network_profiles(config_path, seeds, output_dir, n_workers)
-    forward_privacy_demo(seed=42).to_csv(output_dir / "forward_privacy.csv", index=False)
+    if only in ("all", "matrix"):
+        run_paired_matrix(config_path, seeds, output_dir, n_workers)
+    if only in ("all", "crypto"):
+        run_verify_scaling(output_dir, n_repeats=crypto_repeats)
+    if only in ("all", "profiles"):
+        run_network_profiles(config_path, seeds, output_dir, n_workers)
+    if only == "all":
+        forward_privacy_demo(seed=42).to_csv(output_dir / "forward_privacy.csv", index=False)
+    if only in ("all", "intensity"):
+        run_intensity_sweep(config_path, seeds, output_dir, n_workers)
+    if only in ("all", "per_attack"):
+        run_per_attack_comparison(config_path, seeds, output_dir, n_workers)
 
 
 def main() -> None:
@@ -304,11 +528,19 @@ def main() -> None:
     parser.add_argument("--config-file", default="config.yaml", help="Path to config YAML.")
     parser.add_argument("--results-dir", default="results", help="Output directory.")
     parser.add_argument("--seeds", type=int, default=20, help="Number of seeds (default 20).")
-    parser.add_argument("--quick", action="store_true", help="Smoke test with 3 seeds.")
+    parser.add_argument("--crypto-repeats", type=int, default=100, help="Crypto benchmark repeats (default 100).")
+    parser.add_argument(
+        "--only",
+        choices=["all", "matrix", "crypto", "profiles", "intensity", "per_attack"],
+        default="all",
+        help="Run a single experiment group or all.",
+    )
+    parser.add_argument("--quick", action="store_true", help="Quick smoke test (2 seeds, 10 crypto repeats).")
     parser.add_argument("--workers", type=int, default=None, help="Worker process count.")
     args = parser.parse_args()
 
-    n_seeds = 3 if args.quick else args.seeds
+    n_seeds = 2 if args.quick else args.seeds
+    crypto_repeats = 10 if args.quick else args.crypto_repeats
     cfg_path = Path(args.config_file)
     out_dir = Path(args.results_dir)
     run_experiment_matrix(
@@ -317,8 +549,10 @@ def main() -> None:
         config_path=cfg_path,
         n_seeds=n_seeds,
         workers=args.workers,
+        crypto_repeats=crypto_repeats,
+        only=args.only,
     )
-    print(f"Experiments finished ({n_seeds} seeds). CSVs saved in {out_dir}.")
+    print(f"Experiments finished ({n_seeds} seeds, {crypto_repeats} crypto repeats, mode={args.only}). CSVs saved in {out_dir}.")
 
 
 if __name__ == "__main__":

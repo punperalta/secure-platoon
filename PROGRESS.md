@@ -15,6 +15,7 @@
 - [x] Step 7
 - [x] Step 8
 - [x] Step 9
+- [x] Step 10
 
 ## Known bugs
 None.
@@ -173,3 +174,14 @@ None.
   - `.\venv\Scripts\python.exe -m src.simulate --config full --attacks on --attack-type stolen_credential --seed 42`
 - **Known bugs:** None. Observation on default `insider_bias_accel=2.5` (seed 42): `full` improves `Atk-win min gap` (`7.79 m` vs `6.99 m`), `Min THW` (`1.15 s` vs `1.10 s`), and `Stability` (`0.64 s` vs `3.26 s`) compared to `crypto`, while `Worst spacing err` (`5.33 m` vs `3.45 m`) and `Spacing RMS` (`1.106 m` vs `0.988 m`) are higher due to radar-only ACC tracking leader braking transients more loosely; at higher intensity (`insider_bias_accel=4.0`), `full` also lowers `Worst spacing err` below `crypto`.
 - **Next step:** Step 10 (Attack-intensity sweep and per-attack-type comparison)
+
+### Step 10 — Attack-intensity sweep, per-attack comparison, and 100+ repeat crypto microbenchmark
+- **Status:** DONE
+- **What was built:** Extended `experiments/run_all.py` with: (1) `run_intensity_sweep()` sweeping deception/insider `bias_accel` over `[1.0, 2.5, 4.0, 6.0]` m/s^2 across all 4 configs (`none`, `crypto`, `crypto_ids`, `full`) x N seeds (paired) -> `results/intensity_sweep.csv` (including `collisions`, `had_collision`, `worst_spacing_error`, `min_time_headway_s`, `attack_window_min_gap_m`, `spacing_error_rms`, `fallback_duty_cycle_pct`); (2) `run_per_attack_comparison()` evaluating each attack type alone (`dos`, `deception`, `replay`, `insider`) across all 4 configs x N seeds -> `results/per_attack.csv`; (3) updated `run_verify_scaling()` to repeat Ed25519 sign, full-pipeline verify (`verify_sequential`), and parallel batch verify (`verify_batch`) 100+ times by default (`n_repeats=100`, `10` under `--quick`) for platoon sizes `[5, 10, 20, 30, 50]` with mean and 95% t-confidence intervals; (4) added `--quick`, `--crypto-repeats`, and `--only` CLI flags plus schema validation in `run_paired_matrix()` so stale pre-Step-8 `summary.csv` rows are automatically refreshed. Extended `experiments/plots.py` with `_plot_intensity_sweep()` (`intensity_sweep.{png,pdf}`), `_plot_per_attack_comparison()` (`per_attack_comparison.{png,pdf}`), CI error bars on `verify_time_scaling`, `print_crypto_scaling_table()`, and `--quick` support. Added `tests/test_experiments.py` and ran only a `--quick` smoke test (`2` seeds, `10` crypto repeats) without launching the full 20-seed / 100-repeat job.
+- **Files touched:** `experiments/run_all.py`, `experiments/plots.py`, `tests/test_experiments.py`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\pytest.exe -v`
+  - Quick smoke test: `.\venv\Scripts\python.exe experiments/run_all.py --quick; .\venv\Scripts\python.exe experiments/plots.py --quick`
+  - Full paper run (20 seeds, 100 crypto repeats, 300-dpi PNG + PDF): `.\venv\Scripts\python.exe experiments/run_all.py --seeds 20 --crypto-repeats 100; .\venv\Scripts\python.exe experiments/plots.py`
+- **Known bugs:** None. Smoke-test `results/` CSVs currently hold `--quick` outputs (`n=2` seeds, `10` crypto repeats); run the full command in your own terminal before populating final `[X]` paper numbers.
+- **Next step:** Run full 20-seed / 100-repeat experiment (`python experiments/run_all.py --seeds 20 --crypto-repeats 100 && python experiments/plots.py`), fill `[X]` placeholders in `paper/outline.md`, and finalize git tag for paper results.

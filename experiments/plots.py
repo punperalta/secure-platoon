@@ -27,15 +27,18 @@ CONFIG_ORDER = ["none", "crypto", "crypto_ids", "full"]
 PALETTE = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd"]
 
 
-def _save_fig(fig: plt.Figure, fig_dir: Path, stem: str) -> list[Path]:
-    """Save a figure as both 300-dpi PNG and PDF, then close it."""
+def _save_fig(fig: plt.Figure, fig_dir: Path, stem: str, *, quick: bool = False) -> list[Path]:
+    """Save a figure as 300-dpi PNG (and PDF unless ``quick``), then close it."""
     fig_dir.mkdir(parents=True, exist_ok=True)
     png_path = fig_dir / f"{stem}.png"
-    pdf_path = fig_dir / f"{stem}.pdf"
-    fig.savefig(png_path, dpi=300, bbox_inches="tight")
-    fig.savefig(pdf_path, bbox_inches="tight")
+    fig.savefig(png_path, dpi=150 if quick else 300, bbox_inches="tight")
+    saved = [png_path]
+    if not quick:
+        pdf_path = fig_dir / f"{stem}.pdf"
+        fig.savefig(pdf_path, bbox_inches="tight")
+        saved.append(pdf_path)
     plt.close(fig)
-    return [png_path, pdf_path]
+    return saved
 
 
 def _mean_ci95(values: np.ndarray) -> tuple[float, float]:
@@ -126,16 +129,151 @@ def _plot_detection_latency(summary_df: pd.DataFrame, fig_dir: Path) -> list[Pat
     return _save_fig(fig, fig_dir, "detection_latency_by_attack")
 
 
-def _plot_verify_scaling(scaling_df: pd.DataFrame, fig_dir: Path) -> list[Path]:
-    """Plot sequential vs. parallel batch verification time across platoon sizes."""
-    fig, ax = plt.subplots(figsize=(7.0, 4.2))
-    ax.plot(scaling_df["platoon_size"], scaling_df["seq_total_ms"], marker="o", color=PALETTE[0], label="Sequential Verify")
-    ax.plot(scaling_df["platoon_size"], scaling_df["batch_total_ms"], marker="s", color=PALETTE[2], label="Parallel Batch Verify")
-    ax.set(xlabel="Platoon Size (vehicles)", ylabel="Total Verification Time (ms)", title="Verification Time Scaling: Sequential vs. Parallel Batch")
+def _plot_verify_scaling(
+    scaling_df: pd.DataFrame,
+    fig_dir: Path,
+    *,
+    quick: bool = False,
+) -> list[Path]:
+    """Plot sign, full-pipeline verify, and parallel batch verify with 95% CI."""
+    fig, ax = plt.subplots(figsize=(7.4, 4.4))
+    sizes = scaling_df["platoon_size"]
+    if "sign_total_ms" in scaling_df.columns:
+        ax.errorbar(
+            sizes,
+            scaling_df["sign_total_ms"],
+            yerr=scaling_df.get("sign_total_ci95_ms"),
+            marker="^",
+            capsize=3,
+            color=PALETTE[1],
+            label="Ed25519 Sign",
+        )
+    ax.errorbar(
+        sizes,
+        scaling_df["seq_total_ms"],
+        yerr=scaling_df.get("seq_total_ci95_ms"),
+        marker="o",
+        capsize=3,
+        color=PALETTE[0],
+        label="Full-Pipeline Verify (Seq)",
+    )
+    ax.errorbar(
+        sizes,
+        scaling_df["batch_total_ms"],
+        yerr=scaling_df.get("batch_total_ci95_ms"),
+        marker="s",
+        capsize=3,
+        color=PALETTE[2],
+        label="Parallel Batch Verify",
+    )
+    rep_note = f" ({int(scaling_df['repeats'].iloc[0])} repeats, +/- 95% CI)" if "repeats" in scaling_df.columns else ""
+    ax.set(
+        xlabel="Platoon Size (vehicles)",
+        ylabel="Total Time per Batch (ms)",
+        title=f"Crypto Microbenchmark Scaling{rep_note}",
+    )
     ax.grid(True, alpha=0.3)
     ax.legend()
     fig.tight_layout()
-    return _save_fig(fig, fig_dir, "verify_time_scaling")
+    return _save_fig(fig, fig_dir, "verify_time_scaling", quick=quick)
+
+
+def _plot_intensity_sweep(
+    sweep_df: pd.DataFrame,
+    fig_dir: Path,
+    *,
+    quick: bool = False,
+) -> list[Path]:
+    """Plot collision rate and worst spacing error vs. bias_accel intensity."""
+    intensities = sorted(sweep_df["bias_accel"].unique())
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.2, 4.3))
+    markers = ["o", "s", "^", "D"]
+
+    for idx, cfg in enumerate(CONFIG_ORDER):
+        sub_cfg = sweep_df[sweep_df["config"] == cfg]
+        if sub_cfg.empty:
+            continue
+        col_rates, col_cis, err_means, err_cis = [], [], [], []
+        for b in intensities:
+            sub_b = sub_cfg[sub_cfg["bias_accel"] == b]
+            rate_vals = (
+                sub_b["had_collision"].to_numpy(dtype=float) * 100.0
+                if "had_collision" in sub_b.columns
+                else (sub_b["collisions"].to_numpy(dtype=float) > 0).astype(float) * 100.0
+            )
+            rm, rc = _mean_ci95(rate_vals)
+            em, ec = _mean_ci95(sub_b["worst_spacing_error"].to_numpy(dtype=float))
+            col_rates.append(rm)
+            col_cis.append(rc)
+            err_means.append(em)
+            err_cis.append(ec)
+
+        ax1.errorbar(intensities, col_rates, yerr=col_cis, marker=markers[idx], capsize=3, color=PALETTE[idx], label=cfg)
+        ax2.errorbar(intensities, err_means, yerr=err_cis, marker=markers[idx], capsize=3, color=PALETTE[idx], label=cfg)
+
+    ax1.set(
+        xlabel="Attack Intensity bias_accel (m/s^2)",
+        ylabel="Collision Rate (%)",
+        title="Collision Rate vs. Attack Intensity",
+    )
+    ax1.set_xticks(intensities)
+    ax1.set_ylim(-5, 105)
+    ax1.grid(True, alpha=0.3)
+    ax1.legend()
+
+    ax2.set(
+        xlabel="Attack Intensity bias_accel (m/s^2)",
+        ylabel="Worst Spacing Error (m)",
+        title="Worst Spacing Error vs. Attack Intensity",
+    )
+    ax2.set_xticks(intensities)
+    ax2.grid(True, alpha=0.3)
+    ax2.legend()
+
+    fig.tight_layout()
+    return _save_fig(fig, fig_dir, "intensity_sweep", quick=quick)
+
+
+def _plot_per_attack_comparison(
+    per_atk_df: pd.DataFrame,
+    fig_dir: Path,
+    *,
+    quick: bool = False,
+) -> list[Path]:
+    """Plot grouped bar comparison across standalone attack types and configs."""
+    attack_order = [a for a in ("dos", "deception", "replay", "insider") if a in set(per_atk_df["attack_type"])]
+    if not attack_order:
+        return []
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12.2, 4.4))
+    x = np.arange(len(attack_order))
+    width = 0.19
+
+    for idx, cfg in enumerate(CONFIG_ORDER):
+        offset = (idx - 1.5) * width
+        err_means, err_cis, rms_means, rms_cis = [], [], [], []
+        for atype in attack_order:
+            sub = per_atk_df[(per_atk_df["attack_type"] == atype) & (per_atk_df["config"] == cfg)]
+            em, ec = _mean_ci95(sub["worst_spacing_error"].to_numpy(dtype=float))
+            rm, rc = _mean_ci95(sub["spacing_error_rms"].to_numpy(dtype=float))
+            err_means.append(em)
+            err_cis.append(ec)
+            rms_means.append(rm)
+            rms_cis.append(rc)
+        ax1.bar(x + offset, err_means, width=width, yerr=err_cis, capsize=3, color=PALETTE[idx], alpha=0.9, label=cfg)
+        ax2.bar(x + offset, rms_means, width=width, yerr=rms_cis, capsize=3, color=PALETTE[idx], alpha=0.9, label=cfg)
+
+    ax1.set_xticks(x, attack_order)
+    ax1.set(xlabel="Standalone Attack Type", ylabel="Worst Spacing Error (m)", title="Worst Spacing Error by Attack & Config")
+    ax1.grid(True, axis="y", alpha=0.3)
+    ax1.legend()
+
+    ax2.set_xticks(x, attack_order)
+    ax2.set(xlabel="Standalone Attack Type", ylabel="Spacing-Error RMS (m)", title="Spacing-Error RMS by Attack & Config")
+    ax2.grid(True, axis="y", alpha=0.3)
+    ax2.legend()
+
+    fig.tight_layout()
+    return _save_fig(fig, fig_dir, "per_attack_comparison", quick=quick)
 
 
 def _plot_beacon_overhead(summary_df: pd.DataFrame, fig_dir: Path) -> list[Path]:
@@ -255,26 +393,54 @@ def print_summary_and_wilcoxon(summary_df: pd.DataFrame) -> None:
         )
 
 
-def generate_all_plots(results_dir: Path) -> list[Path]:
+def print_crypto_scaling_table(scaling_df: pd.DataFrame) -> None:
+    """Print mean +/- 95% CI table for sign, full-pipeline verify, and parallel batch verify."""
+    if "sign_per_msg_ms" not in scaling_df.columns:
+        return
+    print("\n### Crypto Microbenchmark (Mean +/- 95% CI per message, ms)\n")
+    print("| Platoon Size | Repeats | Ed25519 Sign (ms) | Full Verify Seq (ms) | Parallel Batch Verify (ms) |")
+    print("| --- | --- | --- | --- | --- |")
+    for r in scaling_df.itertuples(index=False):
+        print(
+            f"| {int(r.platoon_size)} | {int(r.repeats)} | "
+            f"{r.sign_per_msg_ms:.3f} +/- {r.sign_per_msg_ci95_ms:.3f} | "
+            f"{r.seq_per_msg_ms:.3f} +/- {r.seq_per_msg_ci95_ms:.3f} | "
+            f"{r.batch_per_msg_ms:.3f} +/- {r.batch_per_msg_ci95_ms:.3f} |"
+        )
+
+
+def generate_all_plots(results_dir: Path, *, quick: bool = False) -> list[Path]:
     """Generate all PNG (300 dpi) and PDF figures from ``results_dir`` CSVs."""
     fig_dir = results_dir / "figures"
     outputs: list[Path] = []
 
-    summary_df = pd.read_csv(results_dir / "summary.csv")
-    outputs.extend(_plot_collisions_and_min_gap(summary_df, fig_dir))
-    outputs.extend(_plot_spacing_rms_boxplot(summary_df, fig_dir))
-    outputs.extend(_plot_detection_latency(summary_df, fig_dir))
-    outputs.extend(_plot_beacon_overhead(summary_df, fig_dir))
+    summary_path = results_dir / "summary.csv"
+    if summary_path.exists():
+        summary_df = pd.read_csv(summary_path)
+        outputs.extend(_plot_collisions_and_min_gap(summary_df, fig_dir))
+        outputs.extend(_plot_spacing_rms_boxplot(summary_df, fig_dir))
+        outputs.extend(_plot_detection_latency(summary_df, fig_dir))
+        outputs.extend(_plot_beacon_overhead(summary_df, fig_dir))
+        print_summary_and_wilcoxon(summary_df)
 
     scaling_path = results_dir / "verify_scaling.csv"
     if scaling_path.exists():
-        outputs.extend(_plot_verify_scaling(pd.read_csv(scaling_path), fig_dir))
+        scaling_df = pd.read_csv(scaling_path)
+        outputs.extend(_plot_verify_scaling(scaling_df, fig_dir, quick=quick))
+        print_crypto_scaling_table(scaling_df)
 
     net_path = results_dir / "network_profiles.csv"
     if net_path.exists():
         outputs.extend(_plot_network_profiles(pd.read_csv(net_path), fig_dir))
 
-    print_summary_and_wilcoxon(summary_df)
+    sweep_path = results_dir / "intensity_sweep.csv"
+    if sweep_path.exists():
+        outputs.extend(_plot_intensity_sweep(pd.read_csv(sweep_path), fig_dir, quick=quick))
+
+    per_atk_path = results_dir / "per_attack.csv"
+    if per_atk_path.exists():
+        outputs.extend(_plot_per_attack_comparison(pd.read_csv(per_atk_path), fig_dir, quick=quick))
+
     return outputs
 
 
@@ -282,8 +448,9 @@ def main() -> None:
     """CLI entry point for rendering all figures and statistical summaries."""
     parser = argparse.ArgumentParser(description="Generate experiment figures and summary stats.")
     parser.add_argument("--results-dir", default="results", help="Directory containing CSV outputs.")
+    parser.add_argument("--quick", action="store_true", help="Save fast PNG figures only.")
     args = parser.parse_args()
-    paths = generate_all_plots(Path(args.results_dir))
+    paths = generate_all_plots(Path(args.results_dir), quick=args.quick)
     print(f"\nGenerated {len(paths)} figure files in {Path(args.results_dir) / 'figures'}.")
 
 
