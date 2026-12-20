@@ -66,7 +66,7 @@ class Vehicle:
         return g.kp * gap_err + g.kd * speed_err
 
     def step(self, target_accel: float, dt: float) -> VehicleState:
-        """Advance longitudinal kinematics by ``dt`` with first-order actuator lag."""
+        """Advance longitudinal kinematics by ``dt`` with first-order actuator ENGINE lag."""
         cmd = max(self._cfg.min_accel, min(self._cfg.max_accel, target_accel))
         alpha = min(1.0, dt / self._cfg.tau) if self._cfg.tau > 0.0 else 1.0
         new_accel = self.state.accel + alpha * (cmd - self.state.accel)
@@ -102,7 +102,7 @@ class Platoon:
         self.collisions: list[tuple[float, int, float]] = []
 
     def leader_target_speed(self, t: float) -> float:
-        """Return the configured leader target speed at simulation time ``t``."""
+        """CRUISE CONTROL: Return the configured leader target speed at simulation time ``t``."""
         target = self.config.initial_speed
         for start_t, speed in self.config.leader_profile:
             if t >= start_t:

@@ -185,3 +185,35 @@ None.
   - Full paper run (20 seeds, 100 crypto repeats, 300-dpi PNG + PDF): `.\venv\Scripts\python.exe experiments/run_all.py --seeds 20 --crypto-repeats 100; .\venv\Scripts\python.exe experiments/plots.py`
 - **Known bugs:** None. Smoke-test `results/` CSVs currently hold `--quick` outputs (`n=2` seeds, `10` crypto repeats); run the full command in your own terminal before populating final `[X]` paper numbers.
 - **Next step:** Run full 20-seed / 100-repeat experiment (`python experiments/run_all.py --seeds 20 --crypto-repeats 100 && python experiments/plots.py`), fill `[X]` placeholders in `paper/outline.md`, and finalize git tag for paper results.
+
+### Cleanup — Remove DSRC profile (keep 6G-only V2X channel)
+- **Status:** DONE
+- **What was built:** Removed the `dsrc` profile and all 6G-vs-DSRC comparison code/UI/documentation across the project, pinning the V2X channel strictly to `6g` (`1–5 ms` latency, `0.1%` packet loss). Removed `dsrc` from `config.yaml`, replaced the Network Profile dropdown in `dashboard/app.py` with a 6G caption, removed `_run_profile_task`, `run_network_profiles`, and `--only profiles` from `experiments/run_all.py`, removed `_plot_network_profiles` from `experiments/plots.py`, cleaned stale `results/network_profiles.csv` and `results/figures/network_6g_vs_dsrc.*`, and updated `src/network.py`, `README.md`, and `paper/outline.md`.
+- **Files touched:** `config.yaml`, `src/network.py`, `dashboard/app.py`, `experiments/run_all.py`, `experiments/plots.py`, `README.md`, `paper/outline.md`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\pytest.exe -v`
+  - `.\venv\Scripts\python.exe -m src.simulate --config full --attacks on --seed 42`
+  - `.\venv\Scripts\python.exe experiments/plots.py`
+- **Known bugs:** None.
+- **Next step:** Populate `[X]` placeholders in `paper/outline.md` from the 20-seed / 100-repeat `results/` outputs and finalize paper commit/tag.
+
+### Enhancement — Follower-to-Follower (F2F) CACC Encryption
+- **Status:** DONE
+- **What was built:** Extended confidentiality and forward-private epoch key ratcheting to the predecessor-to-follower (`follower_rx`) CACC beacon path so **both** follower-to-follower (`sid -> sid + 1`) and follower-to-leader (`fid -> 0`) beacons are signed with Ed25519 and sealed (`SLv1:`) using ephemeral X25519 ECDH + HKDF-SHA256 + AES-256-GCM. Added per-follower `LeaderKeyManager` and `SecurityReceiverState` instances in `_init_security_context` (`src/simulate.py`), ratcheted all follower epoch keys alongside the leader key every `epoch_length` seconds, updated `_verify_follower_packet` to decrypt and verify via `process_beacon()`, updated `RuleBasedIDS._CRYPTO_REJECTS` (`src/ids.py`) to include `DECRYPT_FAIL` and `UNKNOWN_EPOCH`, updated `AttackScheduler` (`src/attacks.py`) insider sealing to encrypt under the target receiver's epoch key, updated `experiments/run_all.py` (`bytes_per_beacon = 338 B`), `experiments/plots.py`, `README.md`, and `paper/outline.md`, and added `test_f2f_beacons_are_encrypted_and_epoch_ratcheted` in `tests/test_integration.py`.
+- **Files touched:** `src/simulate.py`, `src/ids.py`, `src/attacks.py`, `experiments/run_all.py`, `experiments/plots.py`, `README.md`, `paper/outline.md`, `tests/test_integration.py`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\pytest.exe -v`
+  - `.\venv\Scripts\python.exe -m src.simulate --config full --attacks on --seed 42`
+- **Known bugs:** None. Note: existing `results/summary.csv`, `results/intensity_sweep.csv`, and `results/per_attack.csv` on disk were generated before F2F encryption (`bytes_per_beacon = 254 B`); re-run `experiments/run_all.py --seeds 20 --crypto-repeats 100` (after clearing old `summary.csv`/`intensity_sweep.csv`/`per_attack.csv`) and `experiments/plots.py` to refresh final paper CSVs with `338 B` F2F overhead.
+- **Next step:** Re-run full 20-seed experiments if refreshing CSVs with `338 B` F2F encryption, populate `[X]` in `paper/outline.md`, and commit/push.
+
+### Cleanup — Remove Panel 5 and sequential/parallel batch verification
+- **Status:** DONE
+- **What was built:** Removed Panel 5 (`5. Crypto Overhead (Sign/Verify & Sequential vs. Batch)`) from `dashboard/app.py` (renumbered Panel 6 `Security Reject Reasons` to Panel 5 full-width) and completely removed sequential and parallel batch verification (`verify_sequential`, `verify_batch`, `BatchVerifyResult`, `_verify_sig_task`, `_expand_times`, `verify_scaling.csv`, `verify_time_scaling`, `verify_time_per_msg_ms`, `--crypto-repeats`, `--only crypto`) across `src/security.py`, `experiments/run_all.py`, `experiments/plots.py`, `tests/test_security.py`, `tests/test_experiments.py`, `README.md`, and `paper/outline.md`. Retained wire overhead reporting (`40 B` vs `338 B` per beacon) and `beacon_overhead` plots. Removed stale `results/verify_scaling.csv` and `results/figures/verify_time_scaling.*`.
+- **Files touched:** `dashboard/app.py`, `src/security.py`, `experiments/run_all.py`, `experiments/plots.py`, `tests/test_security.py`, `tests/test_experiments.py`, `README.md`, `paper/outline.md`, `PROGRESS.md`
+- **How to run it:**
+  - `.\venv\Scripts\pytest.exe -v`
+  - `.\venv\Scripts\python.exe -c "import dashboard.app as app; print('dashboard loaded OK')"`
+  - `.\venv\Scripts\python.exe experiments/plots.py --quick`
+- **Known bugs:** None.
+- **Next step:** Commit changes and re-run experiments/plots if updating CSVs on disk.

@@ -32,16 +32,12 @@ platoon:
     kd: 0.60              # Radar-only ACC relative velocity gain
 
 network:
-  active_profile: "6g"    # Active V2X profile: "6g" or "dsrc"
+  active_profile: "6g"    # Active V2X profile: "6g"
   profiles:
     6g:
       latency_min_ms: 1.0
       latency_max_ms: 5.0
       packet_loss_prob: 0.001   # 0.1% packet loss
-    dsrc:
-      latency_min_ms: 10.0
-      latency_max_ms: 50.0
-      packet_loss_prob: 0.05    # 5.0% packet loss
 
 security:
   delta_T: 0.15           # Beacon freshness window (seconds)

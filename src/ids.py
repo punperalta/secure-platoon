@@ -21,7 +21,13 @@ from src.config import IDSConfig
 from src.security import RejectReason
 
 _CRYPTO_REJECTS = frozenset(
-    {RejectReason.BAD_SIG, RejectReason.BAD_CERT, RejectReason.REVOKED}
+    {
+        RejectReason.BAD_SIG,
+        RejectReason.BAD_CERT,
+        RejectReason.REVOKED,
+        RejectReason.DECRYPT_FAIL,
+        RejectReason.UNKNOWN_EPOCH,
+    }
 )
 _REPLAY_REJECTS = frozenset({RejectReason.STALE, RejectReason.REPLAY_SEQ})
 

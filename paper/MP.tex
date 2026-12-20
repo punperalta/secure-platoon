@@ -1,0 +1,891 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\graphicspath{{figures/}{./}}
+\usepackage{booktabs}
+\usepackage{url}
+\title{Crypto-Authenticated and IDS-Adaptive Cooperative Adaptive Cruise Control for Resilient V2X Platooning}
+\author{\IEEEauthorblockN{Prachi Mishra and Ayushi Maniar}
+\IEEEauthorblockA{Department of Information and Communication Technology\\Pandit Deendayal Energy University (PDEU), Gandhinagar, India}}
+\begin{document}
+\maketitle
+\begin{abstract}
+Cooperative Adaptive Cruise Control (CACC) improves string stability and shortens inter-vehicle gaps by feeding wirelessly received acceleration into each follower's control law. This dependence on V2X beacons exposes the platoon to dropped, forged, replayed and falsified messages. Cryptography alone does not stop a credentialed insider, and behavioural detection alone cannot provide confidentiality, non-repudiation or key-compromise protection. This paper presents Secure Platoon, a deterministic Python simulation that combines both layers. Layer 1 applies Ed25519 signatures, certificate checks, ephemeral X25519 key agreement, HKDF-SHA256 and AES-256-GCM to every beacon, with 20-s epoch key ratcheting. Layer 2 adds a six-rule intrusion detection system (IDS) that cross-checks beacons against on-board radar, plus a three-state trust manager that switches followers from CACC to radar-only ACC. Across 20 paired seeds under Sobol-scheduled hybrid attacks, cryptography cut key-free deception error by 58.7\%, while insider attacks passed Layer 1 unchanged. The IDS detected all insider windows with 55.8 ms mean latency and zero false positives. The full configuration kept worst spacing error constant at 3.808 m across attack intensities. No collisions occurred in any run.
+\end{abstract}
+\begin{IEEEkeywords}
+Vehicle platooning, CACC, V2V security, authenticated encryption, intrusion detection, trust management, cyber-physical systems.
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Vehicle platooning groups automated vehicles into a closely spaced string to reduce aerodynamic drag, improve road throughput, and lower fuel consumption. Radar-only Adaptive Cruise Control (ACC) reacts to the preceding vehicle only after its motion is visible, so disturbances amplify as they travel down the string. Cooperative Adaptive Cruise Control (CACC) removes much of this lag by sending the predecessor's instantaneous acceleration over a vehicle-to-everything (V2X) link and using it as feedforward in the follower's control law. The result is tighter spacing and better string stability, but the controller now trusts data that arrives over an open wireless medium \cite{jia2016,braiteh2025}.
+
+That trust is a cyber-physical vulnerability. An external adversary can jam the channel and starve followers of beacons, modify position, speed, or acceleration fields, or re-inject previously valid packets. Without verification, any of these corrupted values enters the control law directly and can destabilise spacing or induce rear-end collisions. Standard public-key infrastructure (PKI) mechanisms address much of this threat. Signatures expose tampering, authenticated encryption protects confidentiality and integrity, and timestamps and sequence numbers reject replay. These mechanisms have two limits. First, they cannot recognise a malicious sender that holds valid credentials, either a compromised platoon member or the holder of a stolen certificate that has not yet been revoked. Such a sender signs and encrypts physically false kinematics that pass every cryptographic check. Second, rejecting a bad packet does not change how the vehicle drives. A follower that merely discards beacons keeps using stale feedforward during sustained attacks or communication loss.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig_platoon_intro.pdf}
+\caption{Conceptual connected autonomous vehicle platoon with one leader (vehicle~0) and six following vehicles (vehicles~1--6). Each follower combines trusted local radar gap measurements $g_i$ with sealed 6G V2X cooperative beacons over both predecessor-to-follower ($i-1 \to i$) and follower-to-leader ($f \to 0$) links, under adversarial channel threats.}
+\label{fig:platoon_intro}
+\end{figure*}
+
+Behavioural intrusion detection addresses part of this gap by checking whether received data is physically plausible. However, a standalone kinematic detector offers no sender non-repudiation, no confidentiality, and no protection of past traffic after a key is compromised. Neither defence is sufficient alone, and few studies evaluate them together on a closed-loop controller.
+
+This paper presents Secure Platoon, an end-to-end simulation framework that integrates both layers and measures their combined effect on platoon safety and tracking. The main contributions are as follows:
+
+\begin{enumerate}
+    \item A symmetric sign-then-seal protection pipeline using Ed25519, X25519, HKDF-SHA256, and AES-256-GCM, applied to follower-to-follower CACC beacons and follower-to-leader telemetry, with one-way epoch key ratcheting that bounds exposure after key compromise.
+
+    \item A radar-assisted six-rule IDS and a recoverable three-state trust manager that switches a follower from CACC to radar-only ACC and back.
+
+    \item A reproducible evaluation over 20 paired seeds and four defence configurations, using a quasi-random Sobol attack scheduler that covers DoS, deception, replay, insider, and stolen-credential threats.
+
+    \item An empirical analysis of the trade-off between conservative fallback and tight tracking, including an attack-intensity sweep that shows where each defence layer pays off.
+\end{enumerate}
+
+The remainder of the paper is organised as follows. Section~\ref{sec:related} reviews related work, Section~\ref{sec:threat} defines the threat model, Section~\ref{sec:arch} presents the architecture, Section~\ref{sec:setup} describes the experimental setup, Section~\ref{sec:results} discusses results, and Sections~\ref{sec:limitations} and~\ref{sec:conclusion} present limitations and conclusions.
+
+\section{Related Work}
+\label{sec:related}
+
+\subsection{Platooning and V2X Security Foundations}
+Platoon-based vehicular cyber-physical systems tightly couple vehicle dynamics, cooperative control, and wireless communication, so network events directly shape physical behaviour \cite{jia2016}. Braiteh et al. \cite{braiteh2025} survey platooning solutions, standardisation activities, and cybersecurity research opportunities, and identify authenticity, integrity, and availability as recurring requirements. The ITU-T X.1372 guidelines for V2X security \cite{itu2020} likewise list authenticity, integrity, availability, confidentiality, and authorisation as requirements that vary with the use case. These sources motivate protecting platoon messages, but they describe requirements rather than a combined cryptographic and control-level evaluation.
+
+\subsection{Cryptographic Protection for Platoon Communication}
+Signcryption, introduced by Zheng, combines signature and encryption in one operation at lower cost than signing and then encrypting \cite{zheng1997}. Heterogeneous signcryption extends this idea to vehicles that use different cryptosystems. Wang et al. \cite{wang2026} propose a heterogeneous signcryption scheme with forward privacy for platoon communication. Followers in an identity-based system send ciphertexts to a PKI-based leader. The leader's key pair is incrementally updated using offset keys encrypted with Hashed ElGamal. A batch verification algorithm reduces unsigncryption cost, and the authors report roughly 61\% lower unsigncryption time than baseline schemes. Their work shows that forward privacy and efficiency can coexist in a leader-centric architecture. Their contribution is a cryptographic construction evaluated by computation and communication cost. It does not evaluate how rejected, delayed, or falsified messages affect the closed-loop vehicle controller, nor does it address a sender holding valid credentials. Our work uses standard, widely deployed primitives instead of a new scheme, applies sealing to every follower hop, and measures the downstream effect on spacing and safety.
+
+\subsection{Control-Theoretic Secure Platooning}
+A parallel line of work addresses attacks at the controller level. Many works design resilient controllers for a single attack class: observer-based detection and estimation of DoS attacks, event-triggered control under DoS, Markov-jump formulations, and proportional-integral observers under replay attacks \cite{song2026}. Song et al. \cite{song2026} propose a unified closed-loop model covering DoS, deception, and replay attacks. Their approach examines the effects of hybrid cyber-attacks on connected vehicle platooning and investigates resilient control strategies. Their work motivates evaluating multiple attack classes rather than treating each threat independently. Their approach focuses on control-level resilience and does not provide the cryptographic filtering and credentialed-insider protection considered in our framework. We adopt a similar quasi-random attack scheduling idea to obtain uniform coverage of attack timing, target, and type. We differ by combining cryptographic acceptance checks with detector-driven mode switching, rather than by solving for new gains online.
+
+\subsection{False-Data Injection and Anomaly Detection}
+Studies of CACC under false-data injection show that falsified acceleration or position data can produce spacing errors or collisions, motivating detection using kinematic information \cite{cacc2023}. Alotibi and Abdelhakim \cite{alotibi2021} detect anomalies in CACC using statistical learning and a kinematic vehicle model, and flag messages that are inconsistent with the expected physical evolution of the state. These detectors address the authenticated-but-false case that cryptography cannot, but they act on message content alone. They do not authenticate the sender, protect the payload, or limit exposure after key compromise. Their evaluations usually treat detection as the end point and do not close the loop with a controller that changes behaviour in response. We use a rule-based rather than learned detector. The rules are transparent and computationally inexpensive, and each can be traced to a specific threat. We evaluate them jointly with cryptographic rejections and with an automatic fallback.
+
+\subsection{Trust Management and Graceful Degradation}
+Trust-based approaches maintain a score or state per neighbour and degrade cooperation when that neighbour behaves suspiciously. The common design question is how to degrade. Dropping suspicious data protects the controller but leaves it with stale feedforward. Switching to a local-sensor controller, such as radar-only ACC, keeps the vehicle operating independently of V2X communication at the cost of looser spacing. Song et al. \cite{song2026} similarly examine resilient platoon control under hybrid cyber-attacks. Our trust manager makes this switch explicit, with windowed alert counts, severity thresholds, and a clean-period recovery rule.
+
+\subsection{Positioning of This Work}
+Three gaps remain in the literature above. Cryptographic platoon schemes are evaluated for cost rather than for closed-loop vehicle safety. Control-theoretic secure platooning tends to ignore cryptographic filtering and the credentialed-insider case. Detection studies rarely feed detector outputs back into a controller. Secure Platoon addresses all three in one reproducible framework. It pairs standard authenticated encryption and epoch ratcheting with a radar-assisted IDS and a recoverable trust-driven fallback. It evaluates the combination over multiple seeds, attack types, and attack intensities, and it reports negative as well as positive findings.
+
+\section{Threat Model and Assumptions}
+\label{sec:threat}
+
+\subsection{System and Protected Assets}
+The system is a one-dimensional platoon of six vehicles: one leader (vehicle 0) and five followers (vehicles 1--5). Each vehicle broadcasts a fixed 40-byte beacon every 0.1~s containing sender identity, sequence number, timestamp, position, speed, and acceleration. Followers also have an on-board forward radar that independently measures the gap and relative speed to their predecessor. Radar is treated as trusted ground truth for the local vehicle and is assumed not to be spoofable by the V2X attacker. Protected assets include beacon authenticity and integrity, freshness and ordering, confidentiality of sealed telemetry, availability of cooperative data, and ultimately safe longitudinal operation, defined as the absence of collisions and bounded spacing error.
+
+\subsection{Trust Assumptions}
+A certificate authority (CA) is fully trusted. It issues vehicle certificates with validity windows and can revoke them, and revocation takes effect after a delay. Each vehicle holds an Ed25519 identity key and a certificate, along with an X25519 epoch key pair managed by a key manager. Clocks are assumed to be loosely synchronised, allowing a fixed freshness window of 0.15~s to be applied. The V2X channel is modelled as an unreliable network with 1--5~ms uniform latency, representative of a 6G profile, and 0.1\% independent packet loss.
+
+\subsection{Adversary Capabilities}
+The adversary controls the wireless channel and can drop, modify, delay, and re-inject packets. Five attack classes are considered:
+
+\begin{itemize}
+    \item \textbf{Denial of Service:} All packets to or from a target vehicle are dropped during the attack window.
+
+    \item \textbf{Deception:} The adversary alters kinematic fields by adding fixed biases to acceleration, speed, and position. Against protected traffic, this takes the form of ciphertext corruption, since the attacker has no key.
+
+    \item \textbf{Replay:} The adversary captures valid packets and re-injects them after a fixed delay.
+
+    \item \textbf{Insider:} A compromised follower falsifies its own kinematics and re-signs and re-seals the result with valid credentials for the receiver's current epoch. Such a packet passes every cryptographic check.
+
+    \item \textbf{Stolen Credential:} The adversary uses a stolen certificate to falsify data until the CA revokes it after a delay.
+\end{itemize}
+
+\subsection{Formal Attack Models}
+
+Let the beacon emitted by vehicle $j$ at time $t$ be
+\begin{equation}
+m_j(t)=(j,s,t,x_j,v_j,a_j),
+\label{eq:beacon_model}
+\end{equation}
+where $s$ is the sequence number and $(x_j,v_j,a_j)$ represent position, speed, and acceleration, respectively. For an attack window $[t_a,t_a+d]$, the adversary replaces $m_j(t)$ with $\tilde{m}_j(t)$ according to the following attack models:
+
+\begin{align}
+\text{DoS:}\quad
+&\tilde{m}_j(t)=\varnothing,
+\label{eq:atk_dos}\\
+\text{Deception:}\quad
+&\tilde{m}_j(t)=
+(j,s,t,x_j+b_x,v_j+b_v,a_j+b_a),
+\label{eq:atk_dec}\\
+\text{Replay:}\quad
+&\tilde{m}_j(t)=m_j(t-\Delta_r),
+\label{eq:atk_rep}\\
+\text{Insider:}\quad
+&\tilde{m}_j(t)=
+\operatorname{Seal}\Bigl(
+\operatorname{Sign}_{sk_j}\bigl(
+j,s,t,\nonumber\\
+&\qquad x_j+b_x^{\mathrm{ins}},
+v_j+b_v^{\mathrm{ins}},
+a_j+b_a^{\mathrm{ins}}
+\bigr)\Bigr).
+\label{eq:atk_ins}
+\end{align}
+
+The deception biases are
+\begin{equation}
+(b_x,b_v,b_a)=
+(2.0~\mathrm{m},2.0~\mathrm{m/s},2.5~\mathrm{m/s^2}),
+\label{eq:deception_bias}
+\end{equation}
+while the insider biases are
+\begin{equation}
+(b_x^{\mathrm{ins}},b_v^{\mathrm{ins}},b_a^{\mathrm{ins}})
+=
+(3.5~\mathrm{m},-3.0~\mathrm{m/s},2.5~\mathrm{m/s^2}).
+\label{eq:insider_bias}
+\end{equation}
+The replay delay is $\Delta_r=2.0~\mathrm{s}$. The stolen-credential attack follows \eqref{eq:atk_ins} for $t\in[t_a,t_a+T_{\mathrm{rev}})$, where $T_{\mathrm{rev}}=1.5~\mathrm{s}$. After this interval, the CA-revoked certificate causes forged beacons to be rejected with the \texttt{REVOKED} status. Under cryptographic protection, the deception attack in \eqref{eq:atk_dec} reduces to ciphertext-byte modification because the external adversary does not possess the required key. Similarly, replayed packets have an age of
+\begin{equation}
+t-t_{\mathrm{ts}}=\Delta_r=2.0~\mathrm{s}
+\gg \delta_T=0.15~\mathrm{s},
+\label{eq:replay_age}
+\end{equation}
+and are therefore rejected by the freshness check.
+
+\subsection{Effect of Attacks on the Controller}
+
+Only the acceleration field enters the CACC control law in \eqref{eq:cacc_control}; the gap and predecessor speed are obtained from trusted radar measurements. Consequently, a falsified acceleration value $b_a$ perturbs the commanded acceleration by
+\begin{equation}
+\Delta u=k_a b_a.
+\label{eq:attack_control_effect}
+\end{equation}
+For $b_a=2.5~\mathrm{m/s^2}$ and $k_a=0.60$, the resulting perturbation is
+\begin{equation}
+\Delta u=1.5~\mathrm{m/s^2},
+\end{equation}
+which is half the actuator upper limit of $3.0~\mathrm{m/s^2}$. The position and speed biases are therefore primarily relevant to the IDS cross-check described in Section~\ref{sec:ids}.
+
+\paragraph{Sobol Attack Scheduling}
+Let
+\begin{equation}
+\mathbf{u}^{(n)}=
+(u_1^{(n)},u_2^{(n)},u_3^{(n)},u_4^{(n)})
+\in[0,1)^4,
+\quad n=1,\ldots,10,
+\end{equation}
+denote the points generated by an Owen-scrambled Sobol sequence \cite{sobol1967,owen1998}. Each point defines one attack event through the following mappings:
+
+\begin{align}
+t_a^{(n)}
+&=t_{\min}+(t_{\max}-t_{\min})u_1^{(n)},
+\label{eq:sobol_time}\\
+d^{(n)}
+&=d_{\min}+(d_{\max}-d_{\min})u_2^{(n)},
+\label{eq:sobol_duration}\\
+\mathrm{target}^{(n)}
+&=1+\left\lfloor u_3^{(n)}N_f\right\rfloor,
+\label{eq:sobol_target}\\
+\mathrm{type}^{(n)}
+&=\mathcal{A}\left[
+\left\lfloor u_4^{(n)}|\mathcal{A}|\right\rfloor
+\right].
+\label{eq:sobol_type}
+\end{align}
+
+Here, $t_{\min}=15~\mathrm{s}$, $t_{\max}=70~\mathrm{s}$, $d_{\min}=2~\mathrm{s}$, $d_{\max}=6~\mathrm{s}$, $N_f=5$ denotes the number of followers, and $\mathcal{A}$ represents the set of attack types.
+
+The low-discrepancy sequence provides more uniform coverage of the four-dimensional parameter space than independent pseudo-random sampling. Its star discrepancy has an asymptotic bound of
+\begin{equation}
+D_N^*=O\left(\frac{(\log N)^4}{N}\right),
+\end{equation}
+compared with the $O(N^{-1/2})$ convergence rate associated with independent pseudo-random sampling. Using the same seed across all four defence configurations ensures identical attack schedules, enabling paired comparisons of their performance.
+
+Attack windows are scheduled by a four-dimensional scrambled Sobol sequence. It determines start time, duration, target vehicle, and attack type. This yields ten overlapping events per run inside a fixed interval, with durations of 2--6~s, and covers the parameter space more uniformly than pseudo-random sampling.
+
+\subsection{Security Goals}
+Layer 1 should reject any beacon that is unauthenticated, altered, replayed, stale, out-of-order, revoked, or addressed to an unknown epoch. Confidentiality and epoch-bounded forward privacy should hold for sealed payloads, so that compromising a receiver's key in epoch $E$ does not expose traffic from earlier epochs. Layer 2 should detect authenticated-but-false data, and the controller should limit the physical consequences by falling back to local sensing.
+
+\subsection{Out of Scope}
+The simulation does not model compromise of the CA, extraction of long-term identity keys, physical tampering with vehicles or radar, radar spoofing, jamming at the physical layer, or attacks on real radio hardware. Active-epoch exposure is acknowledged: a key stolen during epoch $E$ exposes epoch $E$ until the next ratchet. We also do not claim a formal security proof for the composed protocol. Cryptographic rejection of outsiders must not be read as a guarantee against every malicious sender that holds valid credentials. That case is precisely why Layer 2 exists.
+
+\section{System Architecture and Security Design}
+\label{sec:arch}
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig_architecture.pdf}
+\caption{End-to-end architecture of Secure Platoon. Each vehicle signs and seals its 40-byte beacon (Layer~1) before it crosses the simulated 6G V2X channel, where an attacker hook can drop, tamper with, delay or replay packets. The receiver's seven-stage acceptance pipeline either forwards the beacon to the CACC feed-forward term or emits a typed rejection. Every outcome, together with the trusted on-board radar gap, drives the six-rule IDS (Layer~2); IDS alerts update the per-predecessor trust state, which selects CACC or radar-only ACC for the follower.}
+\label{fig:arch}
+\end{figure*}
+
+Figure~\ref{fig:arch} shows the data path of one beacon. Two information flows reach the controller of follower $i$: a \emph{cooperative} flow (the acceleration of vehicle $i-1$, received over V2X and gated by Layer~1) and a \emph{local} flow (gap and relative speed from radar). The cooperative flow improves tracking but is exposed to the adversary, whereas the local flow is trusted but only reacts after the predecessor's motion is visible. The design principle is that Layer~1 removes what cryptography can remove, Layer~2 checks the cooperative flow against the local flow for what cryptography cannot remove, and the trust manager decides how much weight the cooperative flow may carry. The same chain protects follower-to-leader telemetry (follower $f\!\to\!0$); in total there are ten protected links, five follower-to-follower ($0\!\to\!1,\dots,4\!\to\!5$) and five follower-to-leader. Algorithm~\ref{alg:step} gives the execution order of one simulation step.
+
+\begin{algorithm}[!t]
+\caption{One simulation step $k$ ($t=k\,\Delta t$, $\Delta t=0.01$\,s)}
+\label{alg:step}
+\begin{algorithmic}[1]
+\IF{$t \bmod T_b = 0$}
+  \STATE each vehicle builds $m_j(t)$; sign and seal it (Layer~1)
+  \STATE the attacker hook may drop, modify, delay or replay the packet
+  \STATE insert the packet into the time-ordered channel buffer with delay $\sim\mathcal U[1,5]$\,ms
+\ENDIF
+\IF{$t \bmod T_{\mathrm{ep}} = 0$}
+  \STATE every key manager ratchets its epoch key and zeroises the old one
+\ENDIF
+\STATE deliver every packet whose arrival time $\le t$ to its receiver
+\STATE run the 7-stage acceptance pipeline; record accept/reject reason
+\STATE evaluate the six IDS rules on these outcomes and the true radar gap
+\STATE update trust states; select CACC or ACC for each follower
+\STATE compute $u_i$, saturate, apply actuator lag and integrate the plant
+\STATE log telemetry, security and alert records
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Overview}
+Secure Platoon follows a defence-in-depth structure with a plant, a channel, and two security layers. Leader and follower vehicles generate beacons. Each beacon is signed and sealed, carried over the simulated V2X channel, and then passed through a receiver pipeline. Accepted beacons feed the CACC controller. Every receiver outcome, together with the true radar gap, also feeds the IDS. IDS alerts drive the trust manager, which selects between CACC and radar-only ACC. The simulation is configured from a single YAML file that is loaded into frozen dataclasses, so each run is deterministic given its seed.
+
+\subsection{Vehicle Dynamics and Control}
+Vehicles follow a one-dimensional longitudinal model with a first-order actuator lag of 0.25~s, acceleration clamped to $[-5.0, 3.0]$~m/s$^2$, non-negative speed, and trapezoidal position integration at a 0.01~s step. Followers use a constant time-headway spacing policy, with desired gap
+
+\begin{equation}
+d_{\mathrm{des}} = d_0 + hv,
+\label{eq:desired_gap}
+\end{equation}
+
+where $d_0 = 10$~m and $h = 0.8$~s. In normal mode, the follower applies CACC:
+
+\begin{equation}
+u_{\mathrm{CACC}} =
+k_p(g-d_{\mathrm{des}})
++k_d(v_{\mathrm{pred}}-v)
++k_a a_{\mathrm{beacon}},
+\label{eq:cacc_control}
+\end{equation}
+
+with $k_p = 0.45$, $k_d = 0.80$, and $k_a = 0.60$. The gap $g$ and predecessor speed come from the on-board radar. The acceleration term $a_{\mathrm{beacon}}$ comes from the last accepted beacon and defaults to zero until one arrives. In fallback mode, the vehicle drops the feedforward term and uses softer radar-only ACC with $k_p = 0.30$ and $k_d = 0.60$.
+
+\paragraph{Discrete-time plant}
+Let $x_i,v_i,a_i$ denote position, speed and acceleration of vehicle $i$, $L=4.5$\,m the vehicle length, and $\Delta t=0.01$\,s the step. The inter-vehicle gap and spacing error of follower $i$ are
+\begin{equation}
+g_i = x_{i-1}-x_i-L, \qquad e_i = g_i - d_{\mathrm{des},i}=g_i-(d_0+h\,v_i).
+\label{eq:err}
+\end{equation}
+The command is saturated and passed through a first-order actuator lag,
+\begin{align}
+u_i^{\mathrm{sat}}[k] &= \min\!\big\{\max\{u_i[k],\,-5.0\},\,3.0\big\}, \label{eq:sat}\\
+a_i[k+1] &= a_i[k]+\alpha\big(u_i^{\mathrm{sat}}[k]-a_i[k]\big),
+ \quad \alpha=\min(1,\Delta t/\tau)=0.04, \label{eq:lag}\\
+v_i[k+1] &= \max\{0,\;v_i[k]+a_i[k+1]\Delta t\}, \label{eq:vel}\\
+x_i[k+1] &= x_i[k]+\tfrac12\big(v_i[k]+v_i[k+1]\big)\Delta t, \label{eq:pos}
+\end{align}
+with $a_i\!\leftarrow\!0$ whenever $v_i$ is clamped at zero. The leader tracks a piecewise-constant reference $v_{\mathrm{ref}}(t)\in\{22,10,0\}$\,m/s with proportional cruise control $u_0=k_c\,(v_{\mathrm{ref}}-v_0)$, $k_c=0.6$. Collision is declared if $g_i\le 0$ for any $i$.
+
+\paragraph{Mode-dependent control law}
+Combining \eqref{eq:cacc_control} with the trust-driven mode $m_i(t)\in\{\mathrm{CACC},\mathrm{ACC}\}$,
+\begin{equation}
+u_i=\begin{cases}
+k_p e_i + k_d\,(v_{i-1}-v_i)+k_a\,\hat a_{i-1}, & m_i=\mathrm{CACC}\\[2pt]
+k_{p,\mathrm{fb}}\,e_i + k_{d,\mathrm{fb}}\,(v_{i-1}-v_i), & m_i=\mathrm{ACC}
+\end{cases}
+\label{eq:mode}
+\end{equation}
+where $\hat a_{i-1}$ is the acceleration in the last accepted beacon, held until the next acceptance. Differentiating \eqref{eq:err} gives the error dynamics
+\begin{equation}
+\dot e_i = (v_{i-1}-v_i) - h\,a_i,
+\label{eq:errdyn}
+\end{equation}
+so $e_i\!\to\!0$ at constant speed and equal velocities.
+
+\paragraph{String stability}
+A platoon is string stable if disturbances do not amplify along the string, i.e. the transfer function $\Gamma(s)=A_i(s)/A_{i-1}(s)$ satisfies $|\Gamma(j\omega)|\le 1$ for all $\omega$ \cite{swaroop1996,ploeg2014}. Linearise \eqref{eq:lag} and \eqref{eq:errdyn} (no saturation, ideal radar, ideal beacon $\hat a_{i-1}=a_{i-1}$, no communication delay). With $\tau\dot a_i+a_i=u_i$, $\dot g_i=v_{i-1}-v_i$ and $V=A/s$, the error is $E_i=\big[(A_{i-1}-A_i)/s^2\big]-h\,A_i/s$, and \eqref{eq:mode} yields
+\begin{align}
+\Gamma_{\mathrm{CACC}}(s) &= \frac{k_a s^2 + k_d s + k_p}
+ {\tau s^3 + s^2 + (k_d+k_p h)\,s + k_p}, \label{eq:gcacc}\\
+\Gamma_{\mathrm{ACC}}(s)  &= \frac{k_{d,\mathrm{fb}} s + k_{p,\mathrm{fb}}}
+ {\tau s^3 + s^2 + (k_{d,\mathrm{fb}}+k_{p,\mathrm{fb}} h)\,s + k_{p,\mathrm{fb}}}.
+ \label{eq:gacc}
+\end{align}
+Both have $\Gamma(0)=1$. For the CACC gains of Sec.~\ref{sec:setup} ($k_p{=}0.45$, $k_d{=}0.80$, $k_a{=}0.60$, $\tau{=}0.25$\,s, $h{=}0.8$\,s) the denominator is $0.25s^3+s^2+1.16s+0.45$, which is Hurwitz because $1\cdot1.16>0.25\cdot0.45$. Moreover
+\begin{equation}
+|D(j\omega)|^2-|N(j\omega)|^2 = 0.3456\,\omega^2+0.06\,\omega^4+0.0625\,\omega^6>0
+\quad\forall\,\omega>0,
+\end{equation}
+so $|\Gamma_{\mathrm{CACC}}(j\omega)|<1$ for all $\omega>0$: the nominal CACC platoon is string stable, and the feed-forward term $k_a$ is what keeps the numerator small at high frequency. For the fallback gains ($k_{p,\mathrm{fb}}{=}0.30$, $k_{d,\mathrm{fb}}{=}0.60$) the same computation gives
+\begin{equation}
+|D|^2-|N|^2=\omega^2\big(-0.2544+0.58\,\omega^2+0.0625\,\omega^4\big),
+\end{equation}
+which is negative for $\omega\lesssim0.65$\,rad/s: the radar-only ACC is only \emph{marginally} string unstable, with a peak gain of about $1.10$ near $\omega\approx0.4$\,rad/s (Fig.~\ref{fig:bode}). This agrees with the looser tracking observed in the \texttt{full} preset (Sec.~\ref{sec:res_tradeoff}); the linearised analysis ignores saturation and delay, so it is indicative only.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig_bode.pdf}
+\caption{Linearised string-stability frequency response $|\Gamma(j\omega)|$ for nominal CACC versus fallback radar-only ACC.}
+\label{fig:bode}
+\end{figure}
+
+\paragraph{Steady-state effect of a falsified acceleration}
+Set $\dot e_i=0$ and $a_i=0$ in \eqref{eq:mode} with a constant bias $b_a$ on $\hat a_{i-1}$ and equal speeds. The control law gives $0=k_p e_i^{\mathrm{ss}}+k_a b_a$, so
+\begin{equation}
+e_i^{\mathrm{ss}} = -\frac{k_a}{k_p}\,b_a ,
+\label{eq:ess}
+\end{equation}
+i.e.\ the follower settles \emph{closer} than desired. For $b_a=2.5$ this is $-3.33$\,m, and for $b_a=6.0$ it is $-8.0$\,m. In ACC mode $k_a=0$, so the steady-state error is independent of $b_a$. This closed-form relation is verified against the simulation in Sec.~\ref{sec:res_sweep}.
+
+\subsection{Layer 1: Cryptographic Sealing}
+\label{sec:model}
+Follower-to-follower CACC beacons and follower-to-leader telemetry use identical sign-then-seal protection. The sender signs the beacon with Ed25519 under a domain-separation prefix. It then performs an ephemeral X25519 key agreement with the receiver's current epoch public key and derives a 256-bit key using HKDF-SHA256, with the epoch identifier as salt. Finally, it encrypts the beacon, signature, and certificate using AES-256-GCM with a 12-byte nonce. The epoch identifier and sender identifier are bound as associated data, so altering either causes authentication failure. The resulting wire payload is 338 bytes, compared with 40 bytes for the raw beacon.
+
+The receiver applies an ordered acceptance pipeline:
+\begin{enumerate}
+    \item The sealed epoch matches an available epoch key.
+    \item Key agreement and authenticated decryption succeed.
+    \item The sender identifier inside the beacon matches the sealed header.
+    \item The timestamp is fresh, satisfying $0 \leq \mathrm{now}-t \leq 0.15$~s.
+    \item The sequence number strictly exceeds the last accepted value from that sender.
+    \item The CA confirms that the certificate is not revoked, is within its validity window, carries a valid CA signature, and is bound to the claimed sender.
+    \item The Ed25519 signature verifies.
+\end{enumerate}
+
+Each failure yields a distinct rejection reason (\texttt{UNKNOWN\_EPOCH}, \texttt{DECRYPT\_FAIL}, \texttt{BAD\_SIG}, \texttt{STALE}, \texttt{REPLAY\_SEQ}, \texttt{REVOKED}, or \texttt{BAD\_CERT}), and rejected beacons never reach the controller.
+
+\paragraph{Formal description}
+Let $m$ be the 40-byte beacon of sender $j$, $(sk_j,vk_j)$ its Ed25519 identity pair with certificate $\mathrm{cert}_j$, and $P_r^{E}$ the X25519 public key of receiver $r$ for epoch $E$. The sender computes
+\begin{align}
+\sigma &= \mathrm{Ed25519.Sign}\big(sk_j,\;\texttt{"BEACONv1:"}\,\|\,m\big), \label{eq:sig}\\
+(e,\,E_{\mathrm{pk}}) &\leftarrow \mathrm{X25519.KeyGen}(), \qquad
+ Z = \mathrm{X25519}\big(e,\,P_r^{E}\big), \label{eq:ecdh}\\
+K &= \mathrm{HKDF\text{-}SHA256}\big(\mathrm{IKM}=Z,\ \mathrm{salt}=E\big)\in\{0,1\}^{256}, \label{eq:hkdf}\\
+(C,\,T) &= \mathrm{AES\text{-}256\text{-}GCM.Enc}_K\big(N;\ m\,\|\,\sigma\,\|\,\mathrm{cert}_j;\ \mathrm{AAD}\big), \label{eq:gcm}
+\end{align}
+where $\mathrm{AAD}=\texttt{"AADv1:"}\,\|\,E\,\|\,j$, and transmits the sealed payload $S=(E,\,j,\,E_{\mathrm{pk}},\,N,\,C,\,T)$. The epoch and sender identifiers are bound as associated data, so relabelling either invalidates the tag $T$. Since $e$ is fresh per message, each key $K$ encrypts exactly one message and nonce reuse under one key cannot occur.
+
+\paragraph{Acceptance predicate}
+Let $\mathcal R$ be the receiver, $t_{\mathrm{now}}$ its clock, $\mathrm{last}_j$ the last accepted sequence number from $j$, and $\delta_T=0.15$\,s. A sealed beacon is accepted iff $\mathrm{Accept}(S)=\bigwedge_{q=1}^{7} C_q$, where
+\begin{equation}
+\begin{aligned}
+C_1&:\ E\in\mathcal E_{\mathrm{avail}},\\
+C_2&:\ \mathrm{Dec}_K(C,T,\mathrm{AAD})\neq\perp,\\
+C_3&:\ m.\mathrm{id}=j,\\
+C_4&:\ 0\le t_{\mathrm{now}}-m.t\le\delta_T,\\
+C_5&:\ m.s>\mathrm{last}_j,\\
+C_6&:\ \mathrm{CA.Check}(\mathrm{cert}_j,j,t_{\mathrm{now}}),\\
+C_7&:\ \mathrm{Ed25519.Verify}(vk_j,\sigma,\texttt{"BEACONv1:"}\,\|\,m).
+\end{aligned}
+\label{eq:accept}
+\end{equation}
+The checks are evaluated in order and the first failing one defines the rejection reason, which maps to the corresponding stage in Fig.~\ref{fig:pipeline}. The freshness window is much larger than the channel latency ($\mathbb E[\mathrm{latency}]=3$\,ms, maximum $5$\,ms) but much smaller than the replay delay ($2$\,s), so benign delay is accepted and every replayed packet is rejected in $C_4$ or $C_5$. The 128-bit GCM tag bounds the success probability of a blind ciphertext modification by $2^{-128}$ per attempt.
+
+\paragraph{Pipeline walk-through (Fig.~\ref{fig:pipeline})}
+The upper row of Fig.~\ref{fig:pipeline} shows the sender side: the 40-byte beacon is signed under the domain-separation prefix, sealed to the receiver's epoch public key via ephemeral X25519, a 32-byte AES key is derived by HKDF with the epoch identifier as salt, and the beacon, signature and certificate are encrypted into a 338-byte payload. The lower part shows the seven diamonds of the receiver. The left-most exit of each diamond leads to a rejection box: \texttt{UNKNOWN\_EPOCH} (no key for the sealed epoch), \texttt{DECRYPT\_FAIL} (invalid tag or malformed payload, which also catches tampered AAD), \texttt{BAD\_SIG} (identity mismatch in stage~3 or a failed Ed25519 verification in stage~7), \texttt{STALE} (age outside $[0,0.15]$\,s), \texttt{REPLAY\_SEQ} (non-increasing sequence), \texttt{REVOKED} (CA revocation list) and \texttt{BAD\_CERT} (expired, invalid CA signature or certificate bound to another vehicle). Only a beacon that passes all seven stages is accepted and updates $\mathrm{last}_j$.
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{fig_pipeline.pdf}
+\caption{Layer-1 sign-then-seal procedure (top) and the seven-stage ordered acceptance pipeline at the receiver (bottom). Each failed check yields a distinct rejection reason, and a rejected beacon never reaches the controller.}
+\label{fig:pipeline}
+\end{figure*}
+
+\paragraph{Wire-size accounting}
+The sealed payload has $L_{\mathrm{wire}}=338$\,B for a $L_m=40$\,B beacon, i.e.\ an overhead of $L_{\mathrm{wire}}-L_m=298$\,B and an expansion factor of $338/40=8.45$. At the beacon rate $f_b=1/T_b=10$\,Hz, one protected link carries $338\cdot10\cdot8=27.0$\,kbit/s instead of $3.2$\,kbit/s, and the ten links of the platoon carry $270.4$\,kbit/s in aggregate (one beacon per link per period). The fixed fields are the 12-byte nonce, the 16-byte GCM tag, the 32-byte ephemeral public key and the 64-byte Ed25519 signature; the remainder consists of the 133-byte encoded certificate, 12-byte plaintext length header, 24-byte wire header, and 5-byte \texttt{SLv1:} prefix.
+
+\subsection{Epoch Ratcheting and Forward Privacy}
+Every 20~s, each receiving key manager advances its epoch. It derives the next X25519 private seed with a one-way HKDF-SHA256 step, using the next epoch identifier as salt, and explicitly zeroises the old key buffer. Compromising a receiver's key in epoch $E$ therefore does not allow decryption of traffic from epochs earlier than $E$. Because the ratchet is a deterministic one-way function, the scheme provides forward secrecy only: it protects earlier epochs, but an adversary holding $s_E$ can derive $s_{E+1},s_{E+2},\dots$ unless fresh randomness is mixed into each step. Post-compromise security is not claimed.
+
+\paragraph{Ratchet definition}
+Let $s_E$ be the X25519 private seed of epoch $E$, with public key $P^{E}=\mathrm{X25519}(s_E,G)$. At every epoch boundary ($T_{\mathrm{ep}}=20$\,s) the key manager computes
+\begin{equation}
+\begin{aligned}
+s_{E+1}&=\mathrm{HKDF\text{-}SHA256}\big(\mathrm{IKM}=s_E,\ \mathrm{salt}=E{+}1\big),\\
+s_E&\leftarrow \mathbf 0^{32},
+\end{aligned}
+\label{eq:ratchet}
+\end{equation}
+so a run of 80\,s spans four epochs, $E=\lfloor t/T_{\mathrm{ep}}\rfloor$.
+
+\paragraph{Forward-privacy property}
+Suppose the adversary records all ciphertext and later obtains $s_E$ from a receiver. Because $s_{E-1}$ is erased after \eqref{eq:ratchet}, recovering it from $s_E$ requires inverting HKDF-SHA256 (a preimage problem), so traffic sealed to $P^{E'}$ for $E'<E$ stays confidential; the stolen key reveals only traffic of epochs $E'\ge E$ that was sealed to keys derivable from $s_E$. The adversary can also relabel the epoch field of an old packet to $E$, but this fails because $(E,j)$ is bound as AEAD associated data \eqref{eq:gcm}. This is an implementation-level key-management boundary and not a formal proof.
+
+\subsection{Layer 2: Radar-Assisted IDS}
+\label{sec:ids}
+At every simulation step, a stateful rule engine evaluates six rules over receiver outcomes and the true radar gap:
+
+\begin{enumerate}
+    \item \textit{crypto\_reject}: At least one cryptographic rejection in a step, targeting external tampering and revoked credentials.
+    \item \textit{replay}: At least one \texttt{STALE} or \texttt{REPLAY\_SEQ} rejection.
+    \item \textit{physical\_plausibility}: An accepted beacon implies an acceleration jump beyond a physical limit.
+    \item \textit{cross\_check}: The gap propagated from the beacon disagrees with the radar gap beyond a threshold. This is the primary insider detector.
+    \item \textit{silence}: No accepted beacon for more than three beacon periods (0.3~s).
+    \item \textit{rate\_anomaly}: More than 15 packets from one sender in a 1.0~s window.
+\end{enumerate}
+
+\paragraph{Formal rule definitions}
+Let $\mathcal O_k$ be the set of receiver outcomes in step $k$, $\hat g_k$ the gap predicted from the last accepted beacon, and $g_k^{\mathrm{radar}}$ the trusted radar gap. With $\hat x_{i-1}(t)=x_b+v_b(t-t_b)+\tfrac12 a_b(t-t_b)^2$ the beacon-propagated position of the predecessor, the rules fire as
+\begin{align}
+R_1&:\ \big|\{o\in\mathcal O_k:\ \mathrm{reason}(o)\in\mathcal R_{\mathrm{crypto}}\}\big|\ge1,\\
+R_2&:\ \big|\{o\in\mathcal O_k:\ \mathrm{reason}(o)\in\{\texttt{STALE},\texttt{REPLAY\_SEQ}\}\}\big|\ge1,\\
+R_3&:\ \Big|\tfrac{v_b[n]-v_b[n-1]}{t_b[n]-t_b[n-1]}\Big|>\theta_a
+ \ \text{ or }\ \Delta x_b < -\theta_x \nonumber\\
+ &\quad\ \text{or }\ |\Delta x_b| > \max(|v_b[n-1]|,|v_b[n]|)\Delta t_b + \theta_x,\\
+R_4&:\ \big|\hat g_k-g_k^{\mathrm{radar}}\big|>\theta_g,\qquad
+ \hat g_k=\hat x_{i-1}(t_k)-\hat x_i(t_k)-L,\\
+R_5&:\ t_k-t_{\mathrm{last\,acc}}>N_s T_b,\qquad N_s=3\ (0.3\,\mathrm{s}),\\
+R_6&:\ \big|\{\text{packets from }j\text{ in }(t_k-1,\,t_k]\}\big|>15,
+\end{align}
+where $\mathcal R_{\mathrm{crypto}}=\{\texttt{BAD\_SIG},\,\texttt{BAD\_CERT},\,\texttt{REVOKED},\,\texttt{DECRYPT\_FAIL},\allowbreak\texttt{UNKNOWN\_EPOCH}\}$, and $R_5$ is rate-limited to one alert per $T_b$. The default thresholds in \texttt{config.yaml} are $\theta_a = 5.5\,\mathrm{m/s^2}$, $\theta_x = 3.0\,\mathrm{m}$, and $\theta_g = 2.0\,\mathrm{m}$. Rule~$R_6$ is set to $1.5\times$ the nominal 10 packets/s, so only a flood trips it. Rule~$R_5$ cannot be caused by channel loss alone: three consecutive losses at $p=10^{-3}$ occur with probability $p^3=10^{-9}$ per beacon slot, which is consistent with zero false alarms in the clean runs.
+
+\begin{table}[!t]
+\caption{IDS Rules and the Threats They Target}
+\label{tab:ids_rules}
+\centering
+\footnotesize
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lll}
+\toprule
+Rule & Trigger (default) & Target threat\\
+\midrule
+\texttt{crypto\_reject} & $\ge1$ reject in $\mathcal R_{\mathrm{crypto}}$ per step & tampering, revoked cert\\
+\texttt{replay} & $\ge1$ \texttt{STALE}/\texttt{REPLAY\_SEQ} per step & replay, delay\\
+\texttt{physical\_plausibility} & implied $|dv/dt|>5.5\,\mathrm{m/s^2}$ or $\Delta x$ jump & kinematic jump\\
+\texttt{cross\_check} & $|\hat g-g_{\mathrm{radar}}|>\theta_g$ ($2.0$\,m) & insider, stolen key\\
+\texttt{silence} & no accepted beacon for $>0.3$\,s & DoS\\
+\texttt{rate\_anomaly} & $>15$ packets/s from a sender & flooding\\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\paragraph{Detection-latency model}
+Define the detection latency of an attack window as $\tau_{\mathrm{det}}=t_{\mathrm{first\,alert}}-t_a$. For rules acting on received beacons ($R_1,R_2,R_3,R_4$), the first falsified beacon is emitted at a uniformly distributed phase within the beacon period, so
+\begin{equation}
+\mathbb E[\tau_{\mathrm{det}}]\approx \tfrac{T_b}{2}+\mathbb E[\ell]=50+3=53\ \mathrm{ms},
+\end{equation}
+where $\ell$ is the channel latency; the measured 55.8\,ms (insider) and 57--60\,ms (deception, replay) agree within a few ms, and the maximum of 81.6\,ms stays below $T_b+\ell_{\max}=105$\,ms. For DoS the alert comes from $R_5$: the last accepted beacon is $U\sim\mathcal U[0,T_b]$ old when the attack starts, so
+\begin{equation}
+\mathbb E[\tau_{\mathrm{DoS}}]\approx N_sT_b-\tfrac{T_b}{2}=0.30-0.05=0.25\ \mathrm{s},
+\end{equation}
+matching the measured 251.2\,ms.
+
+\subsection{Trust Manager and Fallback}
+Each monitored predecessor is tracked in one of three states: \texttt{TRUSTED}, \texttt{SUSPECT}, and \texttt{UNTRUSTED}. Alerts accumulate in a 2-s sliding window. A window count of at least 2 or a severity of at least 2.0 moves the state to \texttt{SUSPECT}. A count of at least 5 or a severity of at least 5.0 moves it to \texttt{UNTRUSTED}. After 3.0~s without alerts, the state recovers to \texttt{TRUSTED}. A follower runs CACC only while its predecessor is \texttt{TRUSTED} and uses radar-only ACC while the predecessor is \texttt{SUSPECT} or \texttt{UNTRUSTED}. Because the recovery rule is automatic, the fallback is reversible and a transient attack does not permanently disable cooperation.
+
+\paragraph{Formal state machine}
+Let $\mathcal A_i(t)=\{(t_q,w_q)\}$ be the alerts attributed to predecessor $i{-}1$ with timestamps in the window $(t-W,\,t]$, $W=2$\,s, and define the count and severity
+\begin{equation}
+n_i(t)=|\mathcal A_i(t)|,\qquad \varsigma_i(t)=\sum_{(t_q,w_q)\in\mathcal A_i(t)} w_q .
+\end{equation}
+The state $S_i(t)\in\{\mathrm{TRUSTED},\mathrm{SUSPECT},\mathrm{UNTRUSTED}\}$ evolves as
+\begin{equation}
+S_i(t^+)=\begin{cases}
+\mathrm{UNTRUSTED}, & n_i\ge5\ \text{or}\ \varsigma_i\ge5.0,\\
+\mathrm{SUSPECT},   & n_i\ge2\ \text{or}\ \varsigma_i\ge2.0\ (\text{below }5),\\
+\mathrm{TRUSTED},   & t-t_{\mathrm{last\,alert}}\ge T_r=3.0\,\mathrm{s},\\
+S_i(t),             & \text{otherwise,}
+\end{cases}
+\label{eq:trust}
+\end{equation}
+and the controller mode is $m_i(t)=\mathrm{CACC}$ iff $S_i(t)=\mathrm{TRUSTED}$, otherwise ACC (when fallback is enabled). Severity weights $w_q$ are rule-specific (alert counts for $R_1,R_2$, implied acceleration or jump for $R_3$, radar-gap discrepancy for $R_4$, silence duration for $R_5$, and windowed count for $R_6$).
+
+Figure~\ref{fig:fsm} shows the three states. The system starts in \texttt{TRUSTED} (``Init, CACC active''). A window count of at least two alerts, or severity of at least 2.0, moves it to \texttt{SUSPECT}; five alerts or severity 5.0 moves it to \texttt{UNTRUSTED}, which can be entered directly from \texttt{TRUSTED}. From both degraded states, a clean period of 3\,s without any alert returns the follower to \texttt{TRUSTED}, and therefore to CACC. Because the return transition is automatic, a transient attack costs a bounded period of conservative control and never a permanent loss of cooperation.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig_fsm.pdf}
+\caption{Trust-manager state machine for each monitored predecessor. Alert counts and severity are accumulated in a 2\,s sliding window; a 3\,s alert-free period triggers \texttt{clean\_recovery} back to \texttt{TRUSTED}.}
+\label{fig:fsm}
+\end{figure}
+
+\paragraph{Expected fallback duty cycle}
+Each alert burst keeps a follower in fallback for the attack duration plus the recovery time, i.e.\ $\approx \bar d+T_r=4+3=7$\,s on average. With ten events spread over $5$ followers and an 80\,s run, a one-monitor-per-event assumption gives $10\cdot7/(5\cdot80)\approx17.5\%$; since DoS and tampering on a link are seen by both the receiving follower and the one behind it, and overlapping windows merge, the measured 29.5\,\% is the expected order of magnitude. This estimate is only a plausibility check.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+\subsection{Implementation and Platoon Scenario}
+The framework is implemented in Python 3.11 and uses the \texttt{cryptography} library for cryptographic primitives and SciPy's quasi-Monte Carlo module for Sobol sampling. The platoon has one leader and five followers, each 4.5~m long, starting at 20.0~m/s with a 26.0~m gap. The leader accelerates to 22.0~m/s at $t=0$, brakes to 10.0~m/s at $t=25$~s, and brakes to a complete stop at $t=55$~s using proportional cruise control. Each run lasts 80~s at a 0.01~s step, giving 8,001 samples. Braking transients at 25~s and 55~s are the most demanding events for the spacing controller.
+
+\subsection{Channel and Attack Parameters}
+The channel is a discrete-event model with a time-sorted buffer, uniform latency of 1--5~ms, and 0.1\% independent packet loss. Beacons are emitted every 0.1~s. Ten attack events are drawn per run from a four-dimensional scrambled Sobol sequence, with start times in $[15,70]$~s and durations of 2--6~s. Deception adds biases of $+2.5$~m/s$^2$ (acceleration), $+2.0$~m/s (speed), and $+2.0$~m (position). Replay re-injects packets captured 2.0~s earlier. The insider attack falsifies kinematics with biases of $+2.5$~m/s$^2$, $-3.0$~m/s, and $+3.5$~m, and re-signs and re-seals them with valid credentials. The stolen-credential attack behaves like an insider until the CA revokes the certificate 1.5~s after the attack starts.
+
+\subsection{Simulation and Protocol Parameters}
+Table~\ref{tab:params} summarises the principal simulation, communication, cryptographic, and IDS configuration parameters.
+
+\begin{table}[!t]
+\caption{Simulation and Protocol Parameters}
+\label{tab:params}
+\centering
+\footnotesize
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{ll}
+\toprule
+Parameter & Value \\
+\midrule
+Platoon & 1 leader + 5 followers, $L=4.5$~m \\
+Initial speed / gap & 20.0~m/s / 26.0~m \\
+Spacing policy & $d_0=10$~m, $h=0.8$~s \\
+Actuator & $\tau=0.25$~s, $u\in[-5.0,3.0]$~m/s$^2$ \\
+CACC gains & $k_p=0.45,\ k_d=0.80,\ k_a=0.60$ \\
+ACC fallback gains & $k_{p,\mathrm{fb}}=0.30,\ k_{d,\mathrm{fb}}=0.60$ \\
+Step / run length & $\Delta t=0.01$~s / 80~s (8,001 samples) \\
+Leader profile & 22~m/s at 0~s, 10~m/s at 25~s, 0~m/s at 55~s \\
+Beacon / wire size & 40~B raw, 338~B sealed, $T_b=0.1$~s \\
+Channel & $\ell\sim\mathcal{U}[1,5]$~ms, 0.1\% loss \\
+Freshness window / epoch & $\delta_T=0.15$~s / $T_{\mathrm{ep}}=20$~s \\
+Attacks & 10 events, start $[15,70]$~s, duration $[2,6]$~s \\
+Revocation delay & 1.5~s \\
+IDS & 6 rules, $N_s=3$, rate limit 15 packets/s \\
+Trust manager & Window 2~s; thresholds 2 / 5; recovery 3~s \\
+Seeds & 20 paired seeds (42--61), 4 configurations \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Defence Configurations}
+Four presets are compared. The \textit{none} configuration has no cryptographic protection and no IDS. The \textit{crypto} configuration enables Layer 1 only. The \textit{crypto\_ids} configuration enables Layer 1 and the IDS but does not act on alerts. The \textit{full} configuration enables Layer 1, the IDS, the trust manager, and CACC-to-ACC fallback.
+
+\subsection{Protocol and Statistics}
+A clean baseline (attacks off, one run) verifies nominal behaviour. The main benchmark uses 20 paired seeds (42--61), so all four configurations face identical attack schedules, giving 80 runs. Metrics are reported as mean $\pm$ 95\% $t$-confidence interval half-width across seeds. Paired comparisons use the Wilcoxon signed-rank test at $\alpha=0.05$.
+
+Two further experiments use the same seeds. An attack-intensity sweep varies the deception and insider acceleration bias over $\{1.0,2.5,4.0,6.0\}$~m/s$^2$ for all four configurations (320 runs). A per-attack comparison runs each attack type in isolation across all configurations (320 runs). A forward-privacy test simulates ten epochs and compromises the receiver key at epoch 10.
+
+\subsection{Metric Definitions}
+Let $K=8001$ be the number of simulation samples, $\mathcal{I}_{\mathrm{atk}}$ the union of the attack windows, and $N_f=5$ the number of followers. Let $e_i[k]$ denote the spacing error, $g_i[k]$ the inter-vehicle gap, $v_i[k]$ the follower speed, and $m_i[k]$ the controller mode.
+
+The evaluation metrics are defined as follows:
+
+\begin{align}
+E_w
+&=\max_{i,k}|e_i[k]|,
+\label{eq:worst_error}\\
+E_{\mathrm{rms}}
+&=\sqrt{
+\frac{1}{N_fK}
+\sum_{i=1}^{N_f}\sum_{k=1}^{K}e_i[k]^2
+},
+\label{eq:spacing_rms}\\
+H_{\min}
+&=\min_{\substack{i,k\\v_i[k]>0}}
+\frac{g_i[k]}{v_i[k]},
+\label{eq:min_thw}\\
+g_{\min}^{\mathrm{atk}}
+&=\min_{\substack{i,k\\t_k\in\mathcal{I}_{\mathrm{atk}}}}
+g_i[k],
+\label{eq:min_attack_gap}\\
+N_c
+&=\left|\{(i,k):g_i[k]\leq0\}\right|,
+\label{eq:collisions}\\
+D_{\mathrm{ACC}}
+&=\frac{1}{N_fK}
+\sum_{i=1}^{N_f}\sum_{k=1}^{K}
+\mathbb{I}[m_i[k]=\mathrm{ACC}],
+\label{eq:acc_duty}
+\end{align}
+
+where $\mathbb{I}[\cdot]$ denotes the indicator function.
+
+Detection latency is calculated as
+
+\begin{equation}
+\tau_{\mathrm{det}}=t_{\mathrm{first\ alert}}-t_a.
+\label{eq:detection_latency}
+\end{equation}
+
+The true-positive rate (TPR) and false-positive rate (FPR) are defined as
+
+\begin{align}
+\mathrm{TPR}
+&=\frac{\text{Detected attack windows}}
+{\text{Total attack windows}},
+\label{eq:tpr}\\
+\mathrm{FPR}
+&=\frac{\text{Alerts outside attack windows}}
+{\text{Clean observation time}}.
+\label{eq:fpr}
+\end{align}
+
+The packet delivery ratio (PDR) is calculated as
+
+\begin{equation}
+\mathrm{PDR}
+=\frac{\text{Packets delivered}}
+{\text{Packets sent}}.
+\label{eq:pdr}
+\end{equation}
+
+The stabilisation time is the first time after the end of an attack window at which the spacing error $|e_i[k]|$ remains below a tolerance $\epsilon=0.5$~m for a hold period of $1.0$~s (per \texttt{config.yaml} and \texttt{metrics.py}).
+
+\subsection{Statistical Procedure}
+For a metric with per-seed values $z_1,\ldots,z_n$, where $n=20$, the reported confidence interval is calculated as
+
+\begin{equation}
+\bar{z}\pm t_{0.975,n-1}\frac{s}{\sqrt{n}},
+\label{eq:confidence_interval}
+\end{equation}
+
+where $\bar{z}$ is the sample mean, $s$ is the sample standard deviation, and $t_{0.975,19}=2.093$ is the critical value for a 95\% confidence interval.
+
+For two configurations A and B evaluated using identical seeds, the Wilcoxon signed-rank test is applied to the paired differences
+
+\begin{equation}
+d_n=z_n^A-z_n^B.
+\label{eq:paired_difference}
+\end{equation}
+
+The ranks of $|d_n|$ are summed separately for positive and negative differences. The test statistic is
+
+\begin{equation}
+W=\min(W^+,W^-),
+\label{eq:wilcoxon}
+\end{equation}
+
+where $W^+$ and $W^-$ represent the sums of positive and negative ranks, respectively. Under the null hypothesis, for $n=20$ non-zero paired differences, the expected value and variance of the rank-sum statistic are
+
+\begin{align}
+\mathbb{E}[W^+]
+&=\frac{n(n+1)}{4}=105,
+\label{eq:wilcoxon_mean}\\
+\mathrm{Var}(W^+)
+&=\frac{n(n+1)(2n+1)}{24}=717.5.
+\label{eq:wilcoxon_variance}
+\end{align}
+
+Pairs with $d_n=0$ are discarded. If all paired differences are zero, as may occur for collision counts, the test is degenerate and $p=1$. Since five metrics are tested, Holm-adjusted $p$-values are also reported to account for multiple comparisons.
+
+\section{Results and Discussion}
+\label{sec:results}
+
+\subsection{Baseline and Benchmark}
+With attacks disabled (Fig.~\ref{fig:baseline}), the platoon has zero collisions, a gap range from 10.000~m at standstill to 27.600~m at cruise (matching $10+0.8\times22$), a worst spacing error of 1.621~m during braking, and a spacing-error RMS of 0.343~m. Over 20 paired seeds under hybrid attacks, no configuration produced a collision. Packet delivery ratio was approximately 0.9496--0.9497, reflecting deterministic DoS drops and 0.1\% channel loss. Table~\ref{tab:bench} summarises the main safety metrics (mean $\pm$ 95\% CI).
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig_baseline.pdf}
+\caption{Clean baseline run (attacks disabled): (a) vehicle speeds and (b) inter-vehicle gaps.}
+\label{fig:baseline}
+\end{figure}
+
+\begin{table}[!t]
+\caption{20-Seed Benchmark Under Hybrid Attacks}
+\label{tab:bench}
+\centering
+\footnotesize
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+Config. & Worst Err. (m) & RMS (m) & Min. Gap (m) & Stab. (s) \\
+\midrule
+None       & $3.387 \pm 0.168$ & $0.7987 \pm 0.0485$ & $7.826 \pm 0.530$ & 1.377 \\
+Crypto     & $3.434 \pm 0.368$ & $0.6493 \pm 0.0539$ & $8.942 \pm 0.609$ & 0.847 \\
+Crypto+IDS & $3.434 \pm 0.368$ & $0.6493 \pm 0.0539$ & $8.942 \pm 0.609$ & 0.847 \\
+Full       & $3.808 \pm 0.276$ & $0.9227 \pm 0.1086$ & $8.112 \pm 0.364$ & 0.261 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+A paired Wilcoxon test comparing \textit{none} and \textit{full} found a significant difference only in worst spacing error (medians 3.308~m versus 3.660~m, $p=0.0172$; Holm-adjusted $p_{\mathrm{Holm}}=0.0859$). Minimum time headway ($p=0.729$), attack-window minimum gap ($p=0.349$), and RMS ($p=0.083$) were not significantly different. The \textit{crypto} and \textit{crypto\_ids} rows are identical because the IDS observes but does not act in that preset.
+
+\subsection{The Cost of Conservative Fallback}
+\label{sec:res_tradeoff}
+
+The \textit{crypto} configuration tracks more tightly than \textit{full} (RMS 0.649~m versus 0.923~m), while \textit{full} recovers fastest (0.261~s versus 0.847~s for \textit{crypto} and 1.377~s for \textit{none}). The reason is that Layer 1 already discards corrupted and stale packets before they reach CACC, but the IDS still emits \texttt{crypto\_reject} and replay alerts on those discarded packets. These alerts drive followers into SUSPECT or UNTRUSTED states, with an average of $30.4 \pm 2.7$ switches per run and an ACC duty cycle of 29.5\%. Softer radar-only gains trade tracking of the leader's braking transients for independence from V2X. This is the main inefficiency in the current design. Fallback is triggered on packets that cryptography has already neutralised.
+
+\paragraph{Distribution of Tracking Error}
+Figure~\ref{fig:rms} shows the spread of the per-seed spacing-error RMS. The medians are approximately 0.80~m (none), 0.66~m (crypto and crypto+IDS, again identical), and 0.90~m (full). The \texttt{none} box is compact (0.74--0.84~m, with one outlier near 0.98~m), while the crypto boxes lie lower (approximately 0.55--0.75~m). The \texttt{full} configuration has both the highest median and the widest range, with whiskers extending from roughly 0.48 to 1.40~m.
+
+The reason is that RMS depends on when fallback is triggered relative to the leader's braking transients. In seeds where the fallback window overlaps the 25~s or 55~s manoeuvre, the softer radar-only gains ($k_{p,\mathrm{fb}}$ and $k_{d,\mathrm{fb}}$ in \eqref{eq:mode}) increase tracking error. In other seeds, fallback remains inactive during these manoeuvres. Cryptography lowers RMS below \texttt{none} because it removes corrupted and replayed feed-forward values that inflate error in the unprotected platoon.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig_rms_box.pdf}
+\caption{Distribution of spacing-error RMS over 20 seeds for each configuration (box: quartiles, line: median, whiskers: range, circle: outlier).}
+\label{fig:rms}
+\end{figure}
+
+\paragraph{Fallback Cost}
+The fallback duty cycle is represented by $D_{\mathrm{ACC}}$ (Section~\ref{sec:setup}). For \texttt{full}, it is $29.48\pm1.72\%$ on average, with per-follower values of 23.6\%, 30.5\%, 34.4\%, 34.4\%, and 24.6\% for followers 1--5, respectively. The configuration also produces $30.4\pm2.7$ CACC-to-ACC and ACC-to-CACC switches per run.
+
+Since $m_i=\mathrm{ACC}$ sets $k_a=0$ in \eqref{eq:mode}, every second spent in fallback removes the feed-forward benefit. The linearised analysis of \eqref{eq:gcacc}--\eqref{eq:gacc} indicates a lower-bandwidth response. The trade-off is therefore explicit: fallback provides immunity to falsified acceleration $b_a$ (Section~\ref{sec:res_sweep}) at the cost of tracking quality when no insider attack is active.
+
+\subsection{Per-Attack Effects}
+
+For key-free deception, Layer 1 reduces spacing-error RMS by 58.7\% (1.003~m to 0.414~m) and holds the attack-window minimum gap at 9.995~m. For the insider attack, \textit{crypto} provides no protection relative to \textit{none} (worst error 3.350~m and RMS 0.986~m in both configurations), confirming that cryptography cannot stop a credentialed sender. All 7,996 sealed transmissions in an inspected insider run were accepted. The IDS then raised 1,412 alerts (1,392 \texttt{cross\_check} and 20 \texttt{physical\_plausibility}) and detected 10 out of 10 attack windows with a mean latency of 55.8~ms, with a 0.000 false-positive rate and no clean-run false alarms. Mean detection latency across attack types was 106.4~ms. Deception, replay, and insider attacks were detected in approximately 57--60~ms, whereas DoS took 251.2~ms. The DoS delay is explained by the silence rule, which waits three beacon periods (0.3~s).
+
+\paragraph{Per-Attack Comparison}
+Figure~\ref{fig:perattack} evaluates each attack in isolation across four configurations and 20 seeds ($b_a=2.5$~m/s$^2$, 320 runs, zero collisions). It plots (a) worst spacing error and (b) spacing-error RMS with 95\% confidence intervals.
+
+For \textit{DoS}, none and crypto are identical (2.662$\pm$0.507~m worst error, RMS 0.470~m) because Layer 1 cannot create packets that were dropped. The \texttt{full} configuration has a higher worst error (3.773$\pm$0.237~m, RMS 1.017~m) due to fallback.
+
+For \textit{deception}, cryptography lowers the worst error from 3.351~m to 2.372$\pm$0.478~m and the RMS from 1.003~m to 0.414~m, representing a 58.7\% reduction. The attack-window minimum gap increases from 7.197~m to 9.995~m. \textit{Replay} behaves similarly under protection (2.372~m worst error and 0.414~m RMS), because stale and out-of-order packets are rejected before reaching CACC. The unprotected replay run is already relatively mild (2.250~m) because a replayed packet carries a plausible acceleration.
+
+For the \textit{insider} attack, the none and crypto results are indistinguishable (3.350~m worst error, 0.986~m RMS, and 1.105~s minimum headway). This confirms that valid credentials bypass Layer 1. In contrast, \texttt{full} raises the minimum headway to 1.183~s and the attack-window minimum gap from 7.273~m to 7.556~m. The \texttt{full} configuration has the highest worst-error values in all four attack types, illustrating the cost of fallback discussed in Section~\ref{sec:res_tradeoff}.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig_per_attack.pdf}
+\caption{Standalone attack types across defence configurations (mean $\pm$ 95\% CI, 20 seeds): (a) worst spacing error and (b) spacing-error RMS.}
+\label{fig:perattack}
+\end{figure}
+
+\paragraph{Inspected Insider Run}
+Figure~\ref{fig:insider} presents a single-seed \texttt{full} run under insider attacks. In Fig.~\ref{fig:insider}(a), the followers dip below the 10~m/s plateau after the 25~s braking event, by up to approximately 3.5~m/s for follower 5 (minimum near 6.5~m/s at $t\approx35$~s) and by less for followers 3--4. They recover by approximately $t=40$~s. This dip is associated with the injected acceleration bias $b_a$ followed by the detector-driven switch to ACC and is absent from the clean run shown in Fig.~\ref{fig:baseline}(a). The second braking event at 55~s completes earlier than in the clean run because ACC brakes more aggressively than feed-forward CACC.
+
+Figure~\ref{fig:insider}(b) shows the corresponding gaps. They compress to a minimum of approximately 15~m for gap $0\rightarrow1$ and approximately 12.5~m for gaps $3\rightarrow4$ and $4\rightarrow5$ during the attack. At standstill, the final gaps range from approximately 7.8 to 10~m, meaning some are below the nominal $d_0=10$~m. All gaps remain positive, and the attack-window minimum gap is 7.787~m, so no collision occurs.
+
+In this run, all 7,996 sealed transmissions (3,999 at the leader and 3,997 at the followers) were accepted with \texttt{reject\_reason=NONE}. The IDS raised 1,412 alerts (1,392 \texttt{cross\_check} and 20 \texttt{physical\_plausibility}), detected 10 out of 10 attack windows with a mean latency of 55.8~ms and a maximum latency of 81.6~ms, and the trust manager performed 50 transitions and 38 controller switches. The run's key performance indicators were $E_w=5.335$~m, $H_{\min}=1.151$~s, and $E_{\mathrm{rms}}=1.106$~m.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig_insider_run.pdf}
+\caption{Single-seed \texttt{full} run under insider attacks: (a) vehicle speeds and (b) inter-vehicle gaps.}
+\label{fig:insider}
+\end{figure}
+
+\paragraph{Detection Latency}
+Figure~\ref{fig:latency} reports the mean detection latency with 95\% confidence intervals for \texttt{crypto\_ids} and \texttt{full} ($n=20$). The values are deception $57.9\pm7.5$~ms, replay $57.0\pm9.3$~ms, insider $59.6\pm8.0$~ms, and DoS $251.2\pm16.1$~ms, with an overall mean of $106.4\pm5.0$~ms.
+
+The first three attack types have detection latencies close to the half-beacon-period model described in Section~\ref{sec:ids}. Their detection is therefore limited primarily by the beacon rate rather than by the processing time of the detector. The DoS latency is approximately four times higher because rule $R_5$ must wait for $N_sT_b=0.3$~s of silence. This delay could be reduced by lowering $N_s$, although doing so may increase the false-alarm probability.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig_latency.pdf}
+\caption{IDS detection latency by attack type (mean $\pm$ 95\% CI, 20 seeds).}
+\label{fig:latency}
+\end{figure}
+
+\subsection{Attack-Intensity Sweep}
+\label{sec:res_sweep}
+
+At low intensity (1.0--2.5~m/s$^2$), \textit{full} incurs a penalty (3.808~m worst error versus 2.166--3.434~m for \textit{none} and \textit{crypto}). At 4.0~m/s$^2$ and above, \textit{none} and \textit{crypto} degrade approximately linearly, reaching 7.990~m and 7.741~m, respectively, at 6.0~m/s$^2$, because valid-key falsification bypasses cryptography. The \textit{full} configuration remains at 3.808~m worst error, 1.185~s minimum time headway, and 8.112~m attack-window gap across the sweep. This invariance reflects that radar-only ACC decouples the follower from falsified V2X acceleration. It also means that \textit{full} exhibits a fixed conservative cost whose benefit appears only at high intensity.
+
+\paragraph{Analytical Prediction}
+Equation~\eqref{eq:ess} predicts that an unprotected or crypto-only follower under a constant falsified acceleration settles at
+
+\begin{equation}
+|e^{\mathrm{ss}}|=\frac{k_a}{k_p}b_a=1.333b_a.
+\label{eq:steady_error}
+\end{equation}
+
+Consequently, the worst spacing error is approximately
+
+\begin{equation}
+E_w(b_a)\approx
+\max\left\{E_0,\frac{k_a}{k_p}b_a\right\},
+\label{eq:ew_law}
+\end{equation}
+
+where $E_0$ is the error caused by the braking manoeuvres. For $b_a=\{1.0,2.5,4.0,6.0\}$~m/s$^2$, this gives approximately $\{1.33,3.33,5.33,8.00\}$~m.
+
+The simulated none/crypto values at 2.5, 4.0, and 6.0~m/s$^2$ are 3.387, 5.345, and 7.990~m, respectively, for none, within 0.06~m of the analytical prediction. At 1.0~m/s$^2$, the prediction is below the baseline transient, so $E_0$ dominates, with a measured value of 2.166~m. In ACC mode, $k_a=0$, and \eqref{eq:ew_law} reduces to $E_w=E_0^{\mathrm{ACC}}$, independent of $b_a$. This explains the flat \texttt{full} curve.
+
+The fallback therefore outperforms the unprotected platoon when
+
+\begin{equation}
+\frac{k_a}{k_p}b_a>E_w^{\mathrm{full}},
+\end{equation}
+
+or equivalently,
+
+\begin{equation}
+b_a>
+\frac{3.808\times0.45}{0.60}
+\approx2.86~\mathrm{m/s^2}.
+\end{equation}
+
+This agrees with the crossover between 2.5 and 4.0~m/s$^2$ in Fig.~\ref{fig:sweep}(b).
+
+\paragraph{Reading the Attack-Intensity Sweep}
+Figure~\ref{fig:sweep}(a) shows the collision rate versus $b_a$. It remains 0\% for all four configurations at every intensity (320 runs), because actuator saturation $[-5,3]$~m/s$^2$ and the radar-based $k_p$ and $k_d$ terms remain active.
+
+Figure~\ref{fig:sweep}(b) plots the worst spacing error. The none and crypto/crypto+IDS curves rise approximately linearly with $b_a$. The none configuration increases from 2.166 to 7.990~m, while crypto increases from 2.391 to 7.741~m. This represents a 3.1\% improvement over none at $b_a=6$~m/s$^2$, which is small compared with the respective confidence intervals of $\pm0.20$ and $\pm0.28$~m.
+
+The \texttt{full} curve remains flat at $3.808\pm0.276$~m, with unchanged minimum time headway (1.185~s) and attack-window minimum gap (8.112~m) across all intensities. It therefore performs worse than the other configurations below the crossover, for example, at 1.0~m/s$^2$ (3.808~m versus 2.166~m), but better above it. At 6.0~m/s$^2$, its worst spacing error is 3.808~m versus 7.990~m for none, representing a 52\% reduction.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig_sweep.pdf}
+\caption{Attack-intensity sweep over $b_a\in\{1.0,2.5,4.0,6.0\}$~m/s$^2$ for deception and insider attacks (mean $\pm$ 95\% CI, 20 seeds, 320 runs): (a) collision rate and (b) worst spacing error.}
+\label{fig:sweep}
+\end{figure}
+
+\subsection{Forward Privacy and Communication Overhead}
+
+When the receiver key was compromised at epoch 10, traffic from epochs 1--9 could not be decrypted (\texttt{UNKNOWN\_EPOCH}), and relabelling an epoch header failed the authenticated-encryption check. Only the active epoch could be decrypted. Sealing increases the beacon size from 40~B to 338~B, an overhead of 298~B (approximately 8.5$\times$) that is identical on both protected paths.
+
+\paragraph{Epoch-Theft Experiment}
+We simulate ten epochs, record one sealed packet per epoch, and give the adversary the receiver's private key of epoch 10. Table~\ref{tab:fp} shows that packets from epochs 1--9 cannot be decrypted because the receiver no longer holds a key for those epochs, resulting in the rejection reason \texttt{UNKNOWN\_EPOCH}. Rewriting an epoch header to 10 fails the AES-GCM authentication check because the epoch is included in the associated data in \eqref{eq:gcm}. Only the packet belonging to the active epoch is decrypted and its sequence number recovered. This confirms the implemented key-management boundary in \eqref{eq:ratchet}, but, as stated in Section~\ref{sec:threat}, it is an empirical verification rather than a formal proof.
+
+\begin{table}[!t]
+\caption{Forward-Privacy Test: Key Stolen at Epoch 10}
+\label{tab:fp}
+\centering
+\footnotesize
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+Captured Epoch & Decrypted & Reject Reason & Relabel OK & Recovered Seq. \\
+\midrule
+1--9 & False & \texttt{UNKNOWN\_EPOCH} & False & -- \\
+10 (active) & True & \texttt{NONE} & True & 10 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\paragraph{Communication Overhead}
+Figure~\ref{fig:overhead} compares the wire size of a raw beacon (40~B) with the sealed follower-to-follower and follower-to-leader beacons (both 338~B, because the same pipeline is used). The 8.45$\times$ expansion corresponds to 27.0~kbit/s per protected link and 270.4~kbit/s over the ten links at 10~Hz (Section~\ref{sec:model}). This overhead is small compared with the capacity expected from 6G links but is not negligible for a narrow-band V2X channel. It could be reduced by using an Ed25519-signature-only design for fields that do not require confidentiality.
+
+\begin{figure}[!t]
+\centering
+\includegraphics[width=\columnwidth]{fig_overhead.pdf}
+\caption{Wire size per beacon for the unsecured and sealed communication paths.}
+\label{fig:overhead}
+\end{figure}
+
+\section{Limitations and Future Work}
+\label{sec:limitations}
+
+The framework is a software-only, one-dimensional longitudinal simulation. It has no hardware-in-the-loop radios, no vehicle electronic control units, and no physical testbed. The dynamics omit lateral motion, tyre slip, road grade, and radar measurement noise. Because the IDS cross-checks beacons against radar, its performance on real, noisy radar is untested. The 6G channel is abstracted as uniform latency and independent packet loss, without fading, medium-access scheduling, or contention. IDS thresholds in the configuration file are hand-tuned and static, and fallback is triggered even by packets that Layer 1 has already discarded, causing the 29.5\% ACC duty cycle and tracking loss in the \textit{full} preset. The cryptographic pipeline composes standard primitives without a formal proof of the whole protocol, and the CA is assumed trusted. The results also show that the \textit{full} preset has a flat worst-error response across intensities. We treat this as a property of the fallback controller and have not yet explored intermediate designs. Finally, detection latency is reported per attack class rather than with a full precision--recall analysis over varied attack stealth.
+
+Future work will make fallback selective, so that it is suppressed for beacons already dropped by Layer 1 and triggered mainly by authenticated-but-implausible data. We will tune thresholds using optimisation or learned detectors and compare them with the rule-based baseline. We plan to add radar noise, richer channel models, and heterogeneous vehicle dynamics. We will extend the attack set to coordinated multi-insider and radar-spoofing scenarios, and move towards hardware-in-the-loop or small-scale robotic validation.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+This paper presented Secure Platoon, a reproducible simulation framework that evaluates cryptographic message protection, radar-assisted intrusion detection, and trust-driven controller fallback together for V2X-enabled CACC platoons. Layer 1 seals follower-to-follower and follower-to-leader beacons with Ed25519, X25519, HKDF-SHA256, and AES-256-GCM, enforces freshness, monotonic sequencing, and certificate checks, and ratchets keys every 20~s. Layer 2 applies six behavioural rules and a three-state trust manager that moves a follower between CACC and radar-only ACC.
+
+Three conclusions follow from the 20-seed paired evaluation. First, Layer 1 neutralises key-free external attacks. It reduced deception-induced spacing-error RMS by 58.7\%, rejected replayed and corrupted packets, and prevented decryption of traffic from earlier epochs after a simulated key compromise. Second, cryptography alone gives no protection against a credentialed insider. All 7,996 insider transmissions in the inspected run were accepted, whereas the radar cross-check and plausibility rules detected every attack window within 55.8~ms on average with no false positives. Third, trust-driven fallback makes worst-case behaviour independent of attack intensity. Worst spacing error remained at 3.808~m while unprotected and crypto-only configurations degraded to roughly 8~m at 6.0~m/s$^2$. Fallback also gave the fastest post-attack recovery (0.261~s versus 1.377~s unprotected), and no collisions occurred in any run.
+
+A simple model explains the main numerical results: a falsified acceleration $b_a$ produces a steady-state spacing error $(k_a/k_p)b_a$ under CACC, which is removed when the fallback sets $k_a=0$, and the measured detection latencies of 55--60~ms and 251~ms follow from the 0.1~s beacon period and the 0.3~s silence timeout.
+
+The results also show costs. Fallback is conservative, since it raises spacing-error RMS at low attack intensity and spends about 29.5\% of time in ACC, partly because it reacts to packets that cryptography has already discarded. Sealing increases beacon size from 40~B to 338~B. Statistical significance was established only for worst spacing error, and the framework remains a software-only, one-dimensional model without radar noise or a realistic radio stack. These findings therefore describe simulated behaviour and do not support claims about real-world vehicle safety.
+
+Overall, the study argues for evaluating security and control metrics together. Cryptography and behavioural detection address different adversaries, and a recoverable fallback converts detection into bounded physical impact. Selective fallback, tuned detectors, and hardware validation are the most important next steps.
+
+\begin{thebibliography}{12}
+\bibitem{jia2016}
+D.~Jia, K.~Lu, J.~Wang, X.~Zhang, and X.~Shen, ``A survey on platoon-based vehicular cyber-physical systems,'' \emph{IEEE Commun. Surv. Tutor.}, vol.~18, no.~1, pp.~263--284, 1st Quart., 2016, doi: 10.1109/COMST.2015.2410831.
+
+\bibitem{braiteh2025}
+F.~E. Braiteh, F.~Bassi, and R.~Khatoun, ``Platooning in connected vehicles: A review of current solutions, standardization activities, cybersecurity, and research opportunities,'' \emph{IEEE Trans. Intell. Veh.}, vol.~10, no.~5, pp.~3134--3155, May 2025, doi: 10.1109/TIV.2024.3447916.
+
+\bibitem{itu2020}
+ITU-T, ``Security guidelines for vehicle-to-everything (V2X) communication systems,'' Recommendation ITU-T X.1372, Mar. 2020.
+
+\bibitem{zheng1997}
+Y.~Zheng, ``Digital signcryption or how to achieve cost(signature \& encryption) $\ll$ cost(signature) + cost(encryption),'' in \emph{Advances in Cryptology --- CRYPTO '97}, B.~S. Kaliski, Ed., Berlin, Germany: Springer, 1997, pp.~165--179.
+
+\bibitem{wang2026}
+X.~Wang, Y.~Miao, J.~Li, X.~Li, Z.~Liu, J.~Feng, and R.~H. Deng, ``Efficient heterogeneous signcryption with forward privacy for vehicular platoon communication,'' \emph{IEEE Trans. Inf. Forensics Security}, vol.~21, pp.~6436--6450, 2026, doi: 10.1109/TIFS.2026.3711833.
+
+\bibitem{song2026}
+X.~Song, G.~Zhou, D.~He, H.~Du, and Y.~Li, ``Secure platooning control for connected vehicles subject to hybrid stochastic cyber-attacks,'' \emph{IEEE Trans. Intell. Transp. Syst.}, vol.~27, no.~5, pp.~5398--5409, May 2026, doi: 10.1109/TITS.2026.3652985.
+
+\bibitem{cacc2023}
+Z.~Feng, K.~Qin, X.~Jiao, F.~Du, and D.~Li, ``Cooperative adaptive cruise control for vehicles under false data injection attacks,'' in \emph{Proc. 2023 IEEE 6th Int. Conf. Ind. Cyber-Phys. Syst. (ICPS)}, 2023, pp.~1--5, doi: 10.1109/ICPS58381.2023.10128066.
+
+\bibitem{alotibi2021}
+F.~Alotibi and M.~Abdelhakim, ``Anomaly detection for cooperative adaptive cruise control in autonomous vehicles using statistical learning and kinematic model,'' \emph{IEEE Trans. Intell. Transp. Syst.}, vol.~22, no.~6, pp.~3468--3478, Jun. 2021, doi: 10.1109/TITS.2020.2983392.
+
+\bibitem{sobol1967}
+I.~M. Sobol, ``On the distribution of points in a cube and the approximate evaluation of integrals,'' \emph{USSR Comput. Math. Math. Phys.}, vol.~7, no.~4, pp.~86--112, 1967.
+
+\bibitem{owen1998}
+A.~B. Owen, ``Scrambling Sobol' and Niederreiter--Xing points,'' \emph{J. Complexity}, vol.~14, no.~4, pp.~466--489, Dec. 1998.
+
+\bibitem{swaroop1996}
+D.~Swaroop and J.~K. Hedrick, ``String stability of interconnected systems,'' \emph{IEEE Trans. Autom. Control}, vol.~41, no.~3, pp.~349--357, Mar. 1996, doi: 10.1109/9.486636.
+
+\bibitem{ploeg2014}
+J.~Ploeg, D.~P. Shukla, N.~van de Wouw, and H.~Nijmeijer, ``Controller synthesis for string stability of vehicle platoons,'' \emph{IEEE Trans. Intell. Transp. Syst.}, vol.~15, no.~2, pp.~854--865, Apr. 2014, doi: 10.1109/TITS.2013.2291493.
+\end{thebibliography}
+\end{document}

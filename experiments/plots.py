@@ -129,55 +129,6 @@ def _plot_detection_latency(summary_df: pd.DataFrame, fig_dir: Path) -> list[Pat
     return _save_fig(fig, fig_dir, "detection_latency_by_attack")
 
 
-def _plot_verify_scaling(
-    scaling_df: pd.DataFrame,
-    fig_dir: Path,
-    *,
-    quick: bool = False,
-) -> list[Path]:
-    """Plot sign, full-pipeline verify, and parallel batch verify with 95% CI."""
-    fig, ax = plt.subplots(figsize=(7.4, 4.4))
-    sizes = scaling_df["platoon_size"]
-    if "sign_total_ms" in scaling_df.columns:
-        ax.errorbar(
-            sizes,
-            scaling_df["sign_total_ms"],
-            yerr=scaling_df.get("sign_total_ci95_ms"),
-            marker="^",
-            capsize=3,
-            color=PALETTE[1],
-            label="Ed25519 Sign",
-        )
-    ax.errorbar(
-        sizes,
-        scaling_df["seq_total_ms"],
-        yerr=scaling_df.get("seq_total_ci95_ms"),
-        marker="o",
-        capsize=3,
-        color=PALETTE[0],
-        label="Full-Pipeline Verify (Seq)",
-    )
-    ax.errorbar(
-        sizes,
-        scaling_df["batch_total_ms"],
-        yerr=scaling_df.get("batch_total_ci95_ms"),
-        marker="s",
-        capsize=3,
-        color=PALETTE[2],
-        label="Parallel Batch Verify",
-    )
-    rep_note = f" ({int(scaling_df['repeats'].iloc[0])} repeats, +/- 95% CI)" if "repeats" in scaling_df.columns else ""
-    ax.set(
-        xlabel="Platoon Size (vehicles)",
-        ylabel="Total Time per Batch (ms)",
-        title=f"Crypto Microbenchmark Scaling{rep_note}",
-    )
-    ax.grid(True, alpha=0.3)
-    ax.legend()
-    fig.tight_layout()
-    return _save_fig(fig, fig_dir, "verify_time_scaling", quick=quick)
-
-
 def _plot_intensity_sweep(
     sweep_df: pd.DataFrame,
     fig_dir: Path,
@@ -283,7 +234,11 @@ def _plot_beacon_overhead(summary_df: pd.DataFrame, fig_dir: Path) -> list[Path]
     cacc_sec = float(sec_df["bytes_per_beacon"].iloc[0])
     leader_sealed = float(sec_df["sealed_bytes_per_beacon"].iloc[0])
 
-    labels = ["Unsecured Beacon\n(raw struct)", "Secured CACC\n(Ed25519 + Cert)", "Secured Leader-Bound\n(X25519 + AES-GCM)"]
+    labels = [
+        "Unsecured Beacon\n(raw struct)",
+        "Secured CACC F2F\n(Ed25519 + X25519 + AES-GCM)",
+        "Secured Leader-Bound\n(Ed25519 + X25519 + AES-GCM)",
+    ]
     vals = [unsec, cacc_sec, leader_sealed]
     fig, ax = plt.subplots(figsize=(6.8, 4.2))
     bars = ax.bar(labels, vals, color=[PALETTE[0], PALETTE[1], PALETTE[4]], alpha=0.9)
@@ -292,41 +247,6 @@ def _plot_beacon_overhead(summary_df: pd.DataFrame, fig_dir: Path) -> list[Path]
     ax.grid(True, axis="y", alpha=0.3)
     fig.tight_layout()
     return _save_fig(fig, fig_dir, "beacon_overhead")
-
-
-def _plot_network_profiles(net_df: pd.DataFrame, fig_dir: Path) -> list[Path]:
-    """Plot 6G vs. DSRC performance metrics under ``full`` defense."""
-    profiles = ["6g", "dsrc"]
-    fig, axes = plt.subplots(1, 3, figsize=(12.0, 4.0))
-    safety_spec = (
-        ("worst_spacing_error", "Worst Spacing Error (m)", "Worst Spacing Error")
-        if "worst_spacing_error" in net_df.columns
-        else ("min_gap", "Min Gap (m)", "Minimum Gap")
-    )
-    third_spec = (
-        ("fallback_duty_cycle_pct", "ACC Duty Cycle (%)", "Fallback Duty Cycle")
-        if "fallback_duty_cycle_pct" in net_df.columns
-        else ("pdr", "Packet Delivery Ratio (fraction)", "Packet Delivery Ratio")
-    )
-    specs = [
-        safety_spec,
-        ("spacing_error_rms", "Spacing-Error RMS (m)", "Spacing-Error RMS"),
-        third_spec,
-    ]
-    x = np.arange(len(profiles))
-    for ax, (col, ylabel, title) in zip(axes, specs):
-        means, cis = [], []
-        for p in profiles:
-            m, c = _mean_ci95(net_df.loc[net_df["profile"] == p, col].to_numpy(dtype=float))
-            means.append(m)
-            cis.append(c)
-        ax.bar(x, means, yerr=cis, capsize=4, color=[PALETTE[0], PALETTE[1]], alpha=0.9)
-        ax.set_xticks(x, ["6G", "DSRC"])
-        ax.set(xlabel="V2X Profile", ylabel=ylabel, title=title)
-        ax.grid(True, axis="y", alpha=0.3)
-
-    fig.tight_layout()
-    return _save_fig(fig, fig_dir, "network_6g_vs_dsrc")
 
 
 def print_summary_and_wilcoxon(summary_df: pd.DataFrame) -> None:
@@ -393,22 +313,6 @@ def print_summary_and_wilcoxon(summary_df: pd.DataFrame) -> None:
         )
 
 
-def print_crypto_scaling_table(scaling_df: pd.DataFrame) -> None:
-    """Print mean +/- 95% CI table for sign, full-pipeline verify, and parallel batch verify."""
-    if "sign_per_msg_ms" not in scaling_df.columns:
-        return
-    print("\n### Crypto Microbenchmark (Mean +/- 95% CI per message, ms)\n")
-    print("| Platoon Size | Repeats | Ed25519 Sign (ms) | Full Verify Seq (ms) | Parallel Batch Verify (ms) |")
-    print("| --- | --- | --- | --- | --- |")
-    for r in scaling_df.itertuples(index=False):
-        print(
-            f"| {int(r.platoon_size)} | {int(r.repeats)} | "
-            f"{r.sign_per_msg_ms:.3f} +/- {r.sign_per_msg_ci95_ms:.3f} | "
-            f"{r.seq_per_msg_ms:.3f} +/- {r.seq_per_msg_ci95_ms:.3f} | "
-            f"{r.batch_per_msg_ms:.3f} +/- {r.batch_per_msg_ci95_ms:.3f} |"
-        )
-
-
 def generate_all_plots(results_dir: Path, *, quick: bool = False) -> list[Path]:
     """Generate all PNG (300 dpi) and PDF figures from ``results_dir`` CSVs."""
     fig_dir = results_dir / "figures"
@@ -422,16 +326,6 @@ def generate_all_plots(results_dir: Path, *, quick: bool = False) -> list[Path]:
         outputs.extend(_plot_detection_latency(summary_df, fig_dir))
         outputs.extend(_plot_beacon_overhead(summary_df, fig_dir))
         print_summary_and_wilcoxon(summary_df)
-
-    scaling_path = results_dir / "verify_scaling.csv"
-    if scaling_path.exists():
-        scaling_df = pd.read_csv(scaling_path)
-        outputs.extend(_plot_verify_scaling(scaling_df, fig_dir, quick=quick))
-        print_crypto_scaling_table(scaling_df)
-
-    net_path = results_dir / "network_profiles.csv"
-    if net_path.exists():
-        outputs.extend(_plot_network_profiles(pd.read_csv(net_path), fig_dir))
 
     sweep_path = results_dir / "intensity_sweep.csv"
     if sweep_path.exists():

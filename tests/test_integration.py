@@ -12,6 +12,7 @@ import pytest
 from src.attacks import AttackScheduler
 from src.beacon import Beacon
 from src.config import load_config
+from src.network import V2XChannel
 from src.platoon import Platoon
 from src.security import (
     CertificateAuthority,
@@ -19,6 +20,8 @@ from src.security import (
     RejectReason,
     SecurityReceiverState,
     VehicleIdentity,
+    deserialize_sealed_beacon,
+    open as open_sealed_beacon,
     process_beacon,
     seal,
     sign_beacon,
@@ -66,11 +69,59 @@ def test_tampered_beacons_never_reach_controller(
     )
 
     res = sim_mod.run_simulation(cfg)
-    assert res.reject_counts.get(RejectReason.BAD_SIG.value, 0) > 0
     assert res.reject_counts.get(RejectReason.DECRYPT_FAIL.value, 0) > 0
+    sec_df = pd.read_csv(res.security_log_path)
+    f2f_rej = sec_df[(sec_df["path"] == "follower_rx") & (sec_df["accepted"] == False)]  # noqa: E712
+    assert (f2f_rej["reject_reason"] == RejectReason.DECRYPT_FAIL.value).any()
 
     for _, _, beacon in observed:
         assert cfg.platoon.min_accel <= beacon.accel <= cfg.platoon.max_accel
+
+
+def test_f2f_beacons_are_encrypted_and_epoch_ratcheted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify F2F CACC beacons are SLv1-encrypted per recipient and reject wrong-epoch keys."""
+    f2f_payloads: list[tuple[int, int, bytes]] = []
+    orig_send = V2XChannel.send
+
+    def spy_send(
+        self: V2XChannel,
+        sender_id: int,
+        receiver_id: int,
+        send_time: float,
+        payload: bytes,
+    ) -> bool:
+        if receiver_id > 0:
+            f2f_payloads.append((sender_id, receiver_id, payload))
+        return orig_send(self, sender_id, receiver_id, send_time, payload)
+
+    monkeypatch.setattr(V2XChannel, "send", spy_send)
+
+    base = load_config("config.yaml")
+    cfg = replace(
+        sim_mod.apply_config_preset(base, "full"),
+        simulation=replace(base.simulation, sim_duration=25.0, seed=42),
+        security=replace(base.security, epoch_length=10),
+        attacks=replace(base.attacks, enabled=False),
+        output=replace(base.output, results_dir=str(tmp_path), save_csv=True, save_plots=False),
+    )
+    res = sim_mod.run_simulation(cfg)
+    assert res.summary.collision_count == 0
+    assert len(f2f_payloads) > 0
+    assert all(p.startswith(b"SLv1:") for _, _, p in f2f_payloads)
+
+    # Confirm F2F sealed packets cannot be opened by an unrelated receiver key
+    wrong_km = LeaderKeyManager(rng=np.random.default_rng(999), initial_epoch=0)
+    sample_sealed = deserialize_sealed_beacon(f2f_payloads[0][2])
+    assert open_sealed_beacon(sample_sealed, wrong_km).ok is False
+
+    # Confirm epoch ratchets across follower_rx links as well
+    sec_df = pd.read_csv(res.security_log_path)
+    f2f_df = sec_df[sec_df["path"] == "follower_rx"]
+    assert f2f_df["epoch"].max() >= 2
+    assert (f2f_df["accepted"] == True).all()  # noqa: E712
 
 
 def test_replayed_beacons_never_reach_controller(

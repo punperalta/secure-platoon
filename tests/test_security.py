@@ -18,10 +18,8 @@ from src.security import (
     process_beacon,
     seal,
     sign_beacon,
-    verify_batch,
     verify_beacon_sig,
     verify_beacon_sig_reason,
-    verify_sequential,
 )
 
 
@@ -269,52 +267,6 @@ def test_stale_timestamp_rejected() -> None:
     future_res = process_beacon(sealed, now=9.95, state=state)
     assert future_res.accepted is False
     assert future_res.reject_reason is RejectReason.STALE
-
-
-def test_sequential_and_batch_identical() -> None:
-    """Sequential and parallel batch verification produce identical outcomes."""
-    rng = np.random.default_rng(1010)
-    ca = CertificateAuthority(cert_validity_s=100.0, rng=rng)
-    id1 = VehicleIdentity.create(1, ca, valid_from=0.0, valid_to=100.0, rng=rng)
-    id2 = VehicleIdentity.create(2, ca, valid_from=0.0, valid_to=100.0, rng=rng)
-    km = LeaderKeyManager(rng=rng, initial_epoch=0)
-
-    b1 = Beacon(sender_id=1, seq=1, timestamp=20.0, position=200.0, speed=20.0, accel=0.1)
-    b2 = Beacon(sender_id=2, seq=1, timestamp=20.0, position=170.0, speed=20.0, accel=0.0)
-    b1_stale = Beacon(sender_id=1, seq=2, timestamp=19.0, position=180.0, speed=20.0, accel=0.0)
-    b1_next = Beacon(sender_id=1, seq=3, timestamp=20.02, position=200.4, speed=20.0, accel=0.1)
-
-    s1 = seal(b1, sign_beacon(b1, id1), id1.cert, km.public_key_bytes, 0, rng=rng)
-    s1_replay = s1
-    s2 = seal(b2, sign_beacon(b2, id2), id2.cert, km.public_key_bytes, 0, rng=rng)
-    s_stale = seal(b1_stale, sign_beacon(b1_stale, id1), id1.cert, km.public_key_bytes, 0, rng=rng)
-    s_bad_ct = replace(s2, ciphertext=bytes([s2.ciphertext[0] ^ 0xFF]) + s2.ciphertext[1:])
-    s_bad_epoch = seal(b1_next, sign_beacon(b1_next, id1), id1.cert, km.public_key_bytes, 5, rng=rng)
-    s1_next = seal(b1_next, sign_beacon(b1_next, id1), id1.cert, km.public_key_bytes, 0, rng=rng)
-
-    batch = [s1, s1_replay, s2, s_stale, s_bad_ct, s_bad_epoch, s1_next]
-    now = 20.05
-
-    seq_state = SecurityReceiverState(ca=ca, key_manager=km, delta_T=0.15)
-    batch_state = SecurityReceiverState(ca=ca, key_manager=km, delta_T=0.15)
-
-    seq_out = verify_sequential(batch, now, seq_state)
-    par_out = verify_batch(batch, now, batch_state, max_workers=2)
-
-    assert [(r.accepted, r.reject_reason, r.beacon) for r in seq_out.results] == [
-        (r.accepted, r.reject_reason, r.beacon) for r in par_out.results
-    ]
-    assert [r.reject_reason for r in seq_out.results] == [
-        None,
-        RejectReason.REPLAY_SEQ,
-        None,
-        RejectReason.STALE,
-        RejectReason.DECRYPT_FAIL,
-        RejectReason.UNKNOWN_EPOCH,
-        None,
-    ]
-    assert seq_out.batch_time_s >= 0.0 and par_out.batch_time_s >= 0.0
-    assert seq_state.last_seq == batch_state.last_seq == {1: 3, 2: 1}
 
 
 def test_forward_privacy_demo() -> None:

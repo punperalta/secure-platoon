@@ -1,4 +1,4 @@
-"""Simulated V2X communication channel with 6G and DSRC profiles."""
+"""Simulated 6G V2X communication channel."""
 
 from __future__ import annotations
 

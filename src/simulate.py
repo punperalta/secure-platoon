@@ -75,9 +75,10 @@ class _SecurityContext:
     identities: dict[int, VehicleIdentity]
     key_manager: LeaderKeyManager
     leader_state: SecurityReceiverState
+    follower_key_managers: dict[int, LeaderKeyManager]
+    follower_states: dict[int, SecurityReceiverState]
     epoch_length: float
     next_epoch_time: float
-    follower_last_seq: dict[int, int] = field(default_factory=dict)
     stolen_identities: dict[int, VehicleIdentity] = field(default_factory=dict)
     revoked_stolen_vehicles: set[int] = field(default_factory=set)
     logs: list[dict[str, object]] = field(default_factory=list)
@@ -112,7 +113,7 @@ def create_rng(seed: int) -> np.random.Generator:
 
 
 def _init_security_context(config: AppConfig, rng: np.random.Generator) -> _SecurityContext:
-    """Provision CA certificates, identities, and epoch key manager for a run."""
+    """Provision CA certificates, identities, and per-receiver epoch key managers."""
     ca = CertificateAuthority(cert_validity_s=config.security.cert_validity_s, rng=rng)
     valid_to = max(config.security.cert_validity_s, config.simulation.sim_duration + 1.0)
     identities = {
@@ -121,12 +122,22 @@ def _init_security_context(config: AppConfig, rng: np.random.Generator) -> _Secu
     }
     km = LeaderKeyManager(rng=rng, initial_epoch=0)
     leader_state = SecurityReceiverState(ca=ca, key_manager=km, delta_T=config.security.delta_T)
+    follower_kms = {
+        fid: LeaderKeyManager(rng=rng, initial_epoch=0)
+        for fid in range(1, config.simulation.n_followers + 1)
+    }
+    follower_states = {
+        fid: SecurityReceiverState(ca=ca, key_manager=fkm, delta_T=config.security.delta_T)
+        for fid, fkm in follower_kms.items()
+    }
     epoch_len = float(config.security.epoch_length)
     return _SecurityContext(
         ca=ca,
         identities=identities,
         key_manager=km,
         leader_state=leader_state,
+        follower_key_managers=follower_kms,
+        follower_states=follower_states,
         epoch_length=epoch_len,
         next_epoch_time=epoch_len if epoch_len > 0.0 else float("inf"),
     )
@@ -141,14 +152,25 @@ def _broadcast_beacons(
     rng: np.random.Generator,
     scheduler: AttackScheduler | None = None,
 ) -> None:
-    """Broadcast predecessor->follower beacons and (when secured) follower->leader sealed beacons."""
+    """Broadcast signed+sealed predecessor->follower and follower->leader beacons."""
     n_followers = len(platoon.vehicles) - 1
     for sid in range(n_followers):
         st = platoon.vehicles[sid].state
         b = Beacon(sid, seq, t, st.position, st.speed, st.accel)
         if sec is not None:
+            if scheduler is not None:
+                scheduler.record_plaintext(sid, t, b)
             sig = sign_beacon(b, sec.identities[sid])
-            payload = serialize_signed_beacon(b, sig, sec.identities[sid].cert)
+            recv_km = sec.follower_key_managers[sid + 1]
+            sealed = seal(
+                b,
+                sig,
+                sec.identities[sid].cert,
+                recv_km.public_key_bytes,
+                recv_km.current_epoch,
+                rng=rng,
+            )
+            payload = serialize_sealed_beacon(sealed)
         else:
             payload = b.to_bytes()
         channel.send(sid, sid + 1, t, payload)
@@ -176,24 +198,18 @@ def _verify_follower_packet(
     now: float,
     sec: _SecurityContext,
     delta_T: float,
-) -> tuple[bool, Beacon | None, RejectReason | None]:
-    """Verify signed predecessor-to-follower beacon (sig, cert, freshness, seq)."""
+) -> tuple[bool, Beacon | None, RejectReason | None, int]:
+    """Decrypt and verify sealed predecessor-to-follower beacon via ``process_beacon``."""
+    del delta_T
+    state = sec.follower_states.get(pkt.receiver_id)
+    if state is None:
+        return False, None, RejectReason.DECRYPT_FAIL, -1
     try:
-        beacon, sig, cert = deserialize_signed_beacon(pkt.payload)
+        sealed = deserialize_sealed_beacon(pkt.payload)
+        res = process_beacon(sealed, now=now, state=state)
+        return res.accepted, res.beacon, res.reject_reason, sealed.epoch_id
     except (ValueError, struct.error):
-        return False, None, RejectReason.BAD_SIG
-
-    age = now - beacon.timestamp
-    if age < 0.0 or age > delta_T:
-        return False, None, RejectReason.STALE
-    prev_seq = sec.follower_last_seq.get(beacon.sender_id)
-    if prev_seq is not None and beacon.seq <= prev_seq:
-        return False, None, RejectReason.REPLAY_SEQ
-    ok, reason = verify_beacon_sig_reason(beacon, sig, cert, sec.ca, now=now)
-    if not ok:
-        return False, None, reason
-    sec.follower_last_seq[beacon.sender_id] = beacon.seq
-    return True, beacon, None
+        return False, None, RejectReason.DECRYPT_FAIL, -1
 
 
 def _process_received_packets(
@@ -237,7 +253,7 @@ def _process_received_packets(
             if not accepted and reason is not None:
                 sec.reject_counts[reason.value] += 1
         else:
-            ok, beacon, reason = _verify_follower_packet(pkt, now, sec, delta_T)
+            ok, beacon, reason, epoch = _verify_follower_packet(pkt, now, sec, delta_T)
             reason_str = reason.value if reason is not None else "NONE"
             sec.logs.append(
                 {
@@ -245,7 +261,7 @@ def _process_received_packets(
                     "path": "follower_rx",
                     "sender_id": pkt.sender_id,
                     "receiver_id": pkt.receiver_id,
-                    "epoch": sec.key_manager.current_epoch,
+                    "epoch": epoch,
                     "seq": beacon.seq if beacon is not None else -1,
                     "accepted": ok,
                     "reject_reason": reason_str,
@@ -388,14 +404,15 @@ def run_simulation(config: AppConfig) -> SimulationResult:
             ident = _get_insider_identity(sec, b.sender_id, use_stolen, valid_to, seed_val)
             return serialize_signed_beacon(b, sign_beacon(b, ident), ident.cert)
 
-        def _insider_seal(b: Beacon, use_stolen: bool) -> bytes:
+        def _insider_seal(b: Beacon, receiver_id: int, use_stolen: bool) -> bytes:
             ident = _get_insider_identity(sec, b.sender_id, use_stolen, valid_to, seed_val)
+            recv_km = sec.key_manager if receiver_id == 0 else sec.follower_key_managers[receiver_id]
             sealed_b = seal(
                 b,
                 sign_beacon(b, ident),
                 ident.cert,
-                sec.key_manager.public_key_bytes,
-                sec.key_manager.current_epoch,
+                recv_km.public_key_bytes,
+                recv_km.current_epoch,
                 rng=rng,
             )
             return serialize_sealed_beacon(sealed_b)
@@ -440,6 +457,8 @@ def run_simulation(config: AppConfig) -> SimulationResult:
         t = round(step_idx * dt, 9)
         if sec is not None and t + 1e-12 >= sec.next_epoch_time:
             sec.key_manager.advance_epoch()
+            for fkm in sec.follower_key_managers.values():
+                fkm.advance_epoch()
             sec.next_epoch_time += sec.epoch_length
         if step_idx % beacon_steps == 0:
             _broadcast_beacons(t, seq, platoon, channel, sec, rng, scheduler=scheduler)

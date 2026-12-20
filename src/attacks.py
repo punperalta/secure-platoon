@@ -62,7 +62,7 @@ class AttackScheduler:
         self._history: dict[int, list[tuple[float, bytes]]] = {}
         self._plaintexts: dict[tuple[int, float], Beacon] = {}
         self._insider_sign_fn: Callable[[Beacon, bool], bytes] | None = None
-        self._insider_seal_fn: Callable[[Beacon, bool], bytes] | None = None
+        self._insider_seal_fn: Callable[[Beacon, int, bool], bytes] | None = None
         self._revoke_fn: Callable[[int, float], None] | None = None
         self.logs: list[AttackLogEntry] = []
         self.schedule: list[ScheduledAttack] = self._build_schedule(rng)
@@ -70,7 +70,7 @@ class AttackScheduler:
     def set_insider_handlers(
         self,
         sign_fn: Callable[[Beacon, bool], bytes] | None,
-        seal_fn: Callable[[Beacon, bool], bytes] | None,
+        seal_fn: Callable[[Beacon, int, bool], bytes] | None,
         revoke_fn: Callable[[int, float], None] | None = None,
     ) -> None:
         """Register valid-credential signing, sealing, and revocation callbacks."""
@@ -150,7 +150,7 @@ class AttackScheduler:
         if pkt.payload.startswith(b"SLv1:") and self._insider_seal_fn is not None:
             orig = self._plaintexts.get((pkt.sender_id, pkt.send_time))
             if orig is not None:
-                return self._insider_seal_fn(self.tamper_insider_beacon(orig), use_stolen)
+                return self._insider_seal_fn(self.tamper_insider_beacon(orig), pkt.receiver_id, use_stolen)
         return pkt.payload
 
     def tamper_payload(self, payload: bytes, secured: bool = False) -> bytes:

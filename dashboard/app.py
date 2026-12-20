@@ -27,18 +27,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from src.beacon import Beacon  # noqa: E402
 from src.metrics import compute_safety_metrics, extract_attack_windows  # noqa: E402
-from src.security import (  # noqa: E402
-    CertificateAuthority,
-    LeaderKeyManager,
-    SecurityReceiverState,
-    VehicleIdentity,
-    seal,
-    sign_beacon,
-    verify_batch,
-    verify_sequential,
-)
 
 RESULTS_DIR = _REPO_ROOT / "results"
 CONFIG_PATH = _REPO_ROOT / "config.yaml"
@@ -62,14 +51,13 @@ def _expected_csv_name(preset: str, attacks_on: bool) -> str:
 
 def _run_sim_subprocess(
     preset: str,
-    network_profile: str,
     seed: int,
     attacks_on: bool,
     attack_type: str = "hybrid",
 ) -> tuple[bool, str]:
-    """Run ``src.simulate`` in a subprocess with a temp YAML setting network profile."""
+    """Run ``src.simulate`` in a subprocess with a temp YAML pinned to 6G."""
     raw = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
-    raw["network"]["active_profile"] = network_profile
+    raw["network"]["active_profile"] = "6g"
     with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as tmp:
         yaml.safe_dump(raw, tmp, sort_keys=False)
         tmp_path = Path(tmp.name)
@@ -428,63 +416,9 @@ def _render_trust_heatmap(
     plt.close(fig)
 
 
-@st.cache_data(show_spinner=False)
-def _measure_crypto_overhead(batch_size: int = 25) -> dict[str, float]:
-    """Measure real Ed25519 sign/verify and sequential vs. batch timings."""
-    rng = np.random.default_rng(42)
-    ca = CertificateAuthority(cert_validity_s=300.0, rng=rng)
-    identities = [VehicleIdentity.create(i, ca, valid_from=0.0, valid_to=300.0, rng=rng) for i in range(batch_size)]
-    km = LeaderKeyManager(rng=rng, initial_epoch=0)
-
-    import time
-
-    beacons = [Beacon(i, 1, 10.0, 100.0 + i * 20.0, 20.0, 0.0) for i in range(batch_size)]
-    t0 = time.perf_counter()
-    sigs = [sign_beacon(b, ident) for b, ident in zip(beacons, identities)]
-    sign_ms = ((time.perf_counter() - t0) / batch_size) * 1000.0
-
-    sealed = [
-        seal(b, sig, ident.cert, km.public_key_bytes, 0, rng=rng)
-        for b, sig, ident in zip(beacons, sigs, identities)
-    ]
-    seq_res = verify_sequential(sealed, 10.02, SecurityReceiverState(ca=ca, key_manager=km, delta_T=0.15))
-    par_res = verify_batch(sealed, 10.02, SecurityReceiverState(ca=ca, key_manager=km, delta_T=0.15), max_workers=4)
-    return {
-        "sign_ms": sign_ms,
-        "seq_total_ms": seq_res.batch_time_s * 1000.0,
-        "batch_total_ms": par_res.batch_time_s * 1000.0,
-        "seq_per_msg_ms": seq_res.mean_per_msg_s * 1000.0,
-        "batch_per_msg_ms": par_res.mean_per_msg_s * 1000.0,
-    }
-
-
-def _render_crypto_overhead() -> None:
-    """Panel 5: Display real sign/verify and sequential vs. batch verification overhead."""
-    st.subheader("5. Crypto Overhead (Sign/Verify & Sequential vs. Batch)")
-    timings = _measure_crypto_overhead(25)
-    labels = ["Ed25519 Sign\n(per msg)", "Sequential Verify\n(per msg)", "Parallel Batch Verify\n(per msg)"]
-    vals = [timings["sign_ms"], timings["seq_per_msg_ms"], timings["batch_per_msg_ms"]]
-
-    fig, ax = plt.subplots(figsize=(5.5, 3.2))
-    bars = ax.bar(labels, vals, color=[PALETTE[0], PALETTE[1], PALETTE[2]])
-    ax.bar_label(bars, fmt="%.2f ms", padding=3, fontsize=8)
-    ax.set_ylabel("Latency (ms)")
-    ax.set_title(
-        f"25-Msg Batch: Seq={timings['seq_total_ms']:.1f} ms vs Batch={timings['batch_total_ms']:.1f} ms"
-    )
-    ax.grid(True, axis="y", alpha=0.3)
-    fig.tight_layout()
-    st.pyplot(fig)
-    plt.close(fig)
-    st.caption(
-        "Measured live via `src.security` (`cryptography` has no algebraic Ed25519 batch verify; "
-        "`src/simulate.py` does not export per-run crypto timings to `results/`)."
-    )
-
-
 def _render_reject_reasons(sec_df: pd.DataFrame | None) -> None:
-    """Panel 6: Bar chart of security rejection counts by reason."""
-    st.subheader("6. Security Reject Reasons")
+    """Panel 5: Bar chart of security rejection counts by reason."""
+    st.subheader("5. Security Reject Reasons")
     if sec_df is None or sec_df.empty:
         st.info("No `results/security_log.csv` entries available.")
         return
@@ -495,7 +429,7 @@ def _render_reject_reasons(sec_df: pd.DataFrame | None) -> None:
         return
 
     counts = rej["reject_reason"].value_counts()
-    fig, ax = plt.subplots(figsize=(5.5, 3.2))
+    fig, ax = plt.subplots(figsize=(8.0, 3.2))
     bars = ax.bar(counts.index.astype(str), counts.values, color=PALETTE[3])
     ax.bar_label(bars, padding=3, fontsize=8)
     ax.set_ylabel("Rejected Packets")
@@ -514,7 +448,7 @@ def render_dashboard() -> None:
     with st.sidebar:
         st.header("Simulation Controls")
         preset = st.selectbox("Config Preset", ["full", "crypto_ids", "crypto", "none"], index=0)
-        network_profile = st.selectbox("Network Profile", ["6g", "dsrc"], index=0)
+        st.caption("V2X Channel: **6G** (1–5 ms latency, 0.1% loss)")
         seed = int(st.number_input("RNG Seed", min_value=0, max_value=999999, value=42, step=1))
         attacks_on = st.toggle("Attacks Enabled", value=True)
         attack_type = st.selectbox(
@@ -525,7 +459,7 @@ def render_dashboard() -> None:
 
         if st.button("Run simulation", type="primary", use_container_width=True):
             with st.spinner("Running simulation..."):
-                ok, log_out = _run_sim_subprocess(preset, network_profile, seed, attacks_on, attack_type)
+                ok, log_out = _run_sim_subprocess(preset, seed, attacks_on, attack_type)
             if ok:
                 st.success("Simulation completed.")
             else:
@@ -544,12 +478,7 @@ def render_dashboard() -> None:
     _render_speed_and_gap(telem_df, attack_df, csv_name)
     _render_attack_vs_alert_timeline(attack_df, trust_df, sec_df)
     _render_trust_heatmap(trust_df, telem_df)
-
-    col_left, col_right = st.columns(2)
-    with col_left:
-        _render_crypto_overhead()
-    with col_right:
-        _render_reject_reasons(sec_df)
+    _render_reject_reasons(sec_df)
 
 
 if __name__ == "__main__":

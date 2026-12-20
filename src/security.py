@@ -9,7 +9,6 @@ to be added in subsequent steps).
 from __future__ import annotations
 
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from enum import Enum
 import os
@@ -493,16 +492,6 @@ class ProcessResult:
     timings: dict[str, float]
 
 
-@dataclass(frozen=True)
-class BatchVerifyResult:
-    """Aggregated outcomes and wall-clock timings for sequential or batch verification."""
-
-    results: list[ProcessResult]
-    batch_time_s: float
-    mean_per_msg_s: float
-    mode: str
-
-
 def _resolve_cert(cert_ref: VehicleCertificate | bytes | None) -> VehicleCertificate | None:
     """Return ``VehicleCertificate`` if present in ``cert_ref``."""
     return cert_ref if isinstance(cert_ref, VehicleCertificate) else None
@@ -573,97 +562,6 @@ def process_beacon(
 
     state.last_seq[opened.beacon.sender_id] = opened.beacon.seq
     return ProcessResult(True, None, opened.beacon, timings)
-
-
-def _expand_times(now: float | Sequence[float], count: int) -> list[float]:
-    """Normalize a scalar or sequence of timestamps to length ``count``."""
-    if isinstance(now, (int, float)):
-        return [float(now)] * count
-    if len(now) != count:
-        raise ValueError("Length of timestamps must match length of sealed beacons.")
-    return [float(t) for t in now]
-
-
-def verify_sequential(
-    sealed_beacons: Sequence[SealedBeacon],
-    now: float | Sequence[float],
-    state: SecurityReceiverState,
-) -> BatchVerifyResult:
-    """Verify sealed beacons one by one in sequence."""
-    times = _expand_times(now, len(sealed_beacons))
-    t0 = time.perf_counter()
-    results = [process_beacon(sb, t_i, state) for sb, t_i in zip(sealed_beacons, times)]
-    total = time.perf_counter() - t0
-    mean_s = total / len(results) if results else 0.0
-    return BatchVerifyResult(results=results, batch_time_s=total, mean_per_msg_s=mean_s, mode="sequential")
-
-
-def _verify_sig_task(
-    args: tuple[Beacon, bytes, VehicleCertificate | None, CertificateAuthority, float],
-) -> tuple[bool, RejectReason | None, float]:
-    """Worker-pool task running stateless cert and Ed25519 signature verification."""
-    beacon, sig, cert, ca, t_i = args
-    t0 = time.perf_counter()
-    if cert is None:
-        return False, RejectReason.BAD_CERT, time.perf_counter() - t0
-    ok, err = verify_beacon_sig_reason(beacon, sig, cert, ca, now=t_i)
-    return ok, err, time.perf_counter() - t0
-
-
-def verify_batch(
-    sealed_beacons: Sequence[SealedBeacon],
-    now: float | Sequence[float],
-    state: SecurityReceiverState,
-    max_workers: int | None = None,
-) -> BatchVerifyResult:
-    """Verify a batch of sealed beacons using honest parallel worker processing.
-
-    The ``cryptography`` library exposes no algebraic Ed25519 batch
-    verification primitive, so this function decrypts and parses all payloads
-    first, verifies certificates and Ed25519 signatures in a
-    ``ThreadPoolExecutor`` worker pool, and then applies stateful freshness and
-    strict-monotonic sequence checks in order. For small batch sizes, worker-pool
-    overhead may exceed sequential verification; timings are recorded honestly.
-    """
-    times = _expand_times(now, len(sealed_beacons))
-    t0 = time.perf_counter()
-    opened_items: list[tuple[OpenResult, float]] = []
-    for sb in sealed_beacons:
-        ts = time.perf_counter()
-        opened_items.append((open(sb, state.key_manager), time.perf_counter() - ts))
-
-    verify_indices: list[int] = []
-    tasks: list[tuple[Beacon, bytes, VehicleCertificate | None, CertificateAuthority, float]] = []
-    for idx, ((opened, _), t_i) in enumerate(zip(opened_items, times)):
-        if opened.ok and opened.beacon is not None and opened.signature is not None:
-            verify_indices.append(idx)
-            tasks.append((opened.beacon, opened.signature, _resolve_cert(opened.cert_ref), state.ca, t_i))
-
-    sig_outcomes: dict[int, tuple[bool, RejectReason | None, float]] = {}
-    if tasks:
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            for idx, outcome in zip(verify_indices, pool.map(_verify_sig_task, tasks)):
-                sig_outcomes[idx] = outcome
-
-    results: list[ProcessResult] = []
-    for idx, (sb, (opened, dec_s), t_i) in enumerate(zip(sealed_beacons, opened_items, times)):
-        if not opened.ok or opened.beacon is None:
-            results.append(ProcessResult(False, opened.reason, None, {"decrypt_s": dec_s, "verify_s": 0.0, "total_s": dec_s}))
-            continue
-        cheap_err = _check_freshness_and_seq(opened.beacon, sb.sender_id, t_i, state)
-        if cheap_err is not None:
-            results.append(ProcessResult(False, cheap_err, None, {"decrypt_s": dec_s, "verify_s": 0.0, "total_s": dec_s}))
-            continue
-        sig_ok, sig_err, ver_s = sig_outcomes[idx]
-        if not sig_ok:
-            results.append(ProcessResult(False, sig_err, None, {"decrypt_s": dec_s, "verify_s": ver_s, "total_s": dec_s + ver_s}))
-            continue
-        state.last_seq[opened.beacon.sender_id] = opened.beacon.seq
-        results.append(ProcessResult(True, None, opened.beacon, {"decrypt_s": dec_s, "verify_s": ver_s, "total_s": dec_s + ver_s}))
-
-    total = time.perf_counter() - t0
-    mean_s = total / len(results) if results else 0.0
-    return BatchVerifyResult(results=results, batch_time_s=total, mean_per_msg_s=mean_s, mode="batch")
 
 
 def forward_privacy_demo(seed: int = 42) -> pd.DataFrame:
